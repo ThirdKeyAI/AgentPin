@@ -12,9 +12,10 @@
  */
 
 import { verifyAgentpinExtension } from './a2a.js';
-import { cardEndpointHost, deriveDiscoveryFromCard, cardKeyPublishedIn } from './resolverLocal.js';
+import { cardEndpointHost, deriveDiscoveryFromCard } from './resolverLocal.js';
 import { fetchDiscoveryDocument } from './discovery.js';
-import { normalizeDomain } from './domain.js';
+import { fetchRevocationDocument, fetchRevocationDocumentIfPresent } from './revocation.js';
+import { normalizeDomain, validateHttpsUrlForDomain, defaultRevocationEndpoint } from './domain.js';
 import { fetchJsonBounded } from './net.js';
 import { AgentPinError, ErrorCode } from './types.js';
 
@@ -33,12 +34,18 @@ export class A2aAgentCardResolver {
      * @param {boolean} [options.requireDiscoveryBinding=true] - spec §4.10.4
      *   step 5: after the card signature verifies, fetch the domain's
      *   `.well-known/agent-identity.json` and require the card key to be
-     *   published there by thumbprint (AP-4). Disable only when another
-     *   channel establishes the card's provenance.
+     *   published there by thumbprint (AP-4) and usable (unexpired,
+     *   signature use). The derived document then carries the published
+     *   key, the domain's `revocation_endpoint` and the declared agent
+     *   status. Disable only when another channel establishes the card's
+     *   provenance; key expiry and agent status are then not available.
+     * @param {boolean} [options.publicOnly=true] - Refuse hosts that are or
+     *   resolve to non-public addresses (ignored when `fetchImpl` is given).
      */
-    constructor({ timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl, requireDiscoveryBinding = true } = {}) {
+    constructor({ timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl, requireDiscoveryBinding = true, publicOnly = true } = {}) {
         this.timeoutMs = timeoutMs;
-        this._fetch = fetchImpl || globalThis.fetch;
+        this._fetchOpts = { timeoutMs, publicOnly };
+        if (fetchImpl) this._fetchOpts.fetchImpl = fetchImpl;
         this.requireDiscoveryBinding = requireDiscoveryBinding;
         this._lastCard = null;
         this._lastDomain = null;
@@ -64,10 +71,7 @@ export class A2aAgentCardResolver {
         domain = normalizeDomain(domain);
         const url = `https://${domain}${AGENT_CARD_PATH}`;
         // No redirects (spec §4.8.5), bounded timeout and body size (AP-7, AP-13).
-        const card = await fetchJsonBounded(url, {
-            fetchImpl: this._fetch,
-            timeoutMs: this.timeoutMs,
-        });
+        const card = await fetchJsonBounded(url, this._fetchOpts);
         if (card === null) {
             throw new AgentPinError(ErrorCode.DISCOVERY_FETCH_FAILED, `Failed to fetch ${url}: HTTP 404`);
         }
@@ -84,27 +88,33 @@ export class A2aAgentCardResolver {
 
         // Spec §4.10.4 step 5 (AP-4): bind the card to the AgentPin identity
         // by requiring its key in the authoritative discovery document.
+        // The derived document takes its key (with expiry), revocation
+        // endpoint and agent status from that document.
+        let authoritative = null;
         if (this.requireDiscoveryBinding) {
-            const authoritative = await fetchDiscoveryDocument(domain, { fetchImpl: this._fetch, timeoutMs: this.timeoutMs });
-            if (!cardKeyPublishedIn(authoritative, card)) {
-                throw new AgentPinError(
-                    ErrorCode.DISCOVERY_INVALID,
-                    `AgentCard key for ${domain} is not published in the domain's discovery document`
-                );
-            }
+            authoritative = await fetchDiscoveryDocument(domain, this._fetchOpts);
         }
 
-        const discovery = deriveDiscoveryFromCard(card);
+        const discovery = deriveDiscoveryFromCard(card, authoritative);
         this._lastCard = card;
         this._lastDomain = domain;
         return discovery;
     }
 
     /**
-     * A2A AgentCards don't carry revocation data. Pair with a separate
-     * revocation resolver if revocation is required. Always returns `null`.
+     * Fetch the domain's revocation document, exactly as the well-known
+     * path does: an endpoint declared in `discovery` (copied from the
+     * authoritative document) must be https on the domain and any failure,
+     * including 404, throws; with none declared the spec §8.1 default URL
+     * is used and only a 404 there means "no revocations" (`null`).
      */
-    async resolveRevocation(_domain, _discovery) {
-        return null;
+    async resolveRevocation(domain, discovery) {
+        domain = normalizeDomain(domain);
+        const endpoint = discovery && discovery.revocation_endpoint;
+        if (endpoint !== undefined && endpoint !== null) {
+            validateHttpsUrlForDomain(endpoint, domain);
+            return fetchRevocationDocument(endpoint, this._fetchOpts);
+        }
+        return fetchRevocationDocumentIfPresent(defaultRevocationEndpoint(domain), this._fetchOpts);
     }
 }

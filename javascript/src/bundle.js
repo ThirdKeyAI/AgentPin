@@ -43,7 +43,7 @@ export function createTrustBundle(createdAt) {
  */
 export function findBundleDiscovery(bundle, domain) {
     const key = bundleKey(domain);
-    return bundle.documents.find(d => bundleKey(d.entity) === key) || null;
+    return (bundle.documents || []).find(d => d && bundleKey(d.entity) === key) || null;
 }
 
 /**
@@ -54,7 +54,7 @@ export function findBundleDiscovery(bundle, domain) {
  */
 export function findBundleRevocation(bundle, domain) {
     const key = bundleKey(domain);
-    return (bundle.revocations || []).find(r => bundleKey(r.entity) === key) || null;
+    return (bundle.revocations || []).find(r => r && bundleKey(r.entity) === key) || null;
 }
 
 /**
@@ -64,15 +64,47 @@ export function findBundleRevocation(bundle, domain) {
  * revocation documents from the bundle, then delegates to
  * verifyCredentialOffline.
  *
+ * The bundle is rejected (DISCOVERY_INVALID) when its `expires_at` has
+ * passed. Pass `opts.publicKeyPem` (the operator key the bundle was signed
+ * with) to also require a valid bundle signature; without it the bundle's
+ * integrity rests on how the caller obtained it.
+ *
  * @param {string} credentialJwt
  * @param {object} bundle - Trust bundle
  * @param {import('./pinning.js').KeyPinStore} pinStore
  * @param {string|null} audience
  * @param {object} [config]
+ * @param {object} [opts]
+ * @param {string} [opts.publicKeyPem] - Require the bundle to be signed by this key
  * @returns {object} VerificationResult
  */
-export function verifyCredentialWithBundle(credentialJwt, bundle, pinStore, audience, config) {
+export function verifyCredentialWithBundle(credentialJwt, bundle, pinStore, audience, config, opts = {}) {
     config = config || defaultVerifierConfig();
+
+    try {
+        if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.documents)) {
+            throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Trust bundle is malformed');
+        }
+        if (opts && opts.publicKeyPem) {
+            verifyTrustBundle(bundle, opts.publicKeyPem);
+        } else {
+            checkBundleExpiry(bundle);
+        }
+    } catch (e) {
+        return {
+            valid: false,
+            agent_id: null,
+            issuer: null,
+            capabilities: null,
+            constraints: null,
+            delegation_verified: null,
+            delegation_chain: null,
+            key_pinning: null,
+            error_code: ErrorCode.DISCOVERY_INVALID,
+            error_message: `Trust bundle rejected: ${(e && e.message) || e}`,
+            warnings: [],
+        };
+    }
 
     let payload;
     try {

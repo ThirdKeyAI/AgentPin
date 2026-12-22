@@ -13,6 +13,7 @@ import (
 	"github.com/ThirdKeyAi/agentpin/go/internal/version"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/a2a"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/crypto"
+	"github.com/ThirdKeyAi/agentpin/go/pkg/discovery"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/domain"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/fetch"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/jwk"
@@ -160,9 +161,14 @@ func SignRevocationDocument(doc *types.RevocationDocument, priv *ecdsa.PrivateKe
 	return nil
 }
 
+// FutureSkewSecs is the clock skew tolerated when checking a revocation
+// document's updated_at and its signing key's exp.
+const FutureSkewSecs int64 = 60
+
 // VerifyRevocationDocument validates doc against the discovery document it
-// belongs to: wire version, entity binding, and (when present) its
-// signature under a key from disc.PublicKeys.
+// belongs to: wire version, entity binding, an updated_at that parses and
+// is not in the future, and (when present) its signature under a usable
+// key from disc.PublicKeys.
 func VerifyRevocationDocument(doc *types.RevocationDocument, disc *types.DiscoveryDocument) error {
 	if doc.AgentpinVersion != version.ProtocolVersion {
 		return fmt.Errorf("unsupported revocation document version: %s", doc.AgentpinVersion)
@@ -177,6 +183,17 @@ func VerifyRevocationDocument(doc *types.RevocationDocument, disc *types.Discove
 	}
 	if docEntity != discEntity {
 		return fmt.Errorf("revocation document entity '%s' does not match discovery entity '%s'", doc.Entity, disc.Entity)
+	}
+	// Spec §8.3: updated_at must parse and must not lie in the future
+	// (beyond clock skew). A future timestamp would defeat any maximum-age
+	// check for as long as the document is replayed.
+	now := time.Now().Unix()
+	updated, err := time.Parse(time.RFC3339, doc.UpdatedAt)
+	if err != nil {
+		return errors.New("revocation document updated_at is not RFC 3339")
+	}
+	if updated.Unix() > now+FutureSkewSecs {
+		return errors.New("revocation document updated_at is in the future")
 	}
 	// Structural check (AP-8): every entry must carry its identifying field.
 	// An operator who publishes the wrong field name (e.g. "id") must get a
@@ -209,6 +226,11 @@ func VerifyRevocationDocument(doc *types.RevocationDocument, disc *types.Discove
 		}
 		if key == nil {
 			return fmt.Errorf("revocation document kid '%s' not found in discovery document", doc.Kid)
+		}
+		// The signing key is held to the same rules as a credential key:
+		// not expired, a signature key, key_ops permitting verify.
+		if err := discovery.CheckKeyUsable(key, now, FutureSkewSecs); err != nil {
+			return fmt.Errorf("revocation document signing key unusable: %w", err)
 		}
 		pub, err := jwk.JWKToVerifyingKey(key)
 		if err != nil {

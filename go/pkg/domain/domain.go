@@ -45,7 +45,24 @@ func invalid(reason string) error {
 // characters, IP literals, empty or over-long labels, leading/trailing
 // hyphens). The result is safe as a pin-store key, file name component and
 // URL host.
+//
+// Single-label names (localhost, intranet host names) are rejected: they
+// are not publicly resolvable identities and usually name a host on the
+// verifier's own network. Use NormalizeWithOptions to allow them in tests
+// and development setups.
 func Normalize(input string) (string, error) {
+	return NormalizeWithOptions(input, Options{})
+}
+
+// Options tunes NormalizeWithOptions. The zero value is the strict default.
+type Options struct {
+	// AllowSingleLabel accepts names without a dot, such as "localhost".
+	// Test and development use only.
+	AllowSingleLabel bool
+}
+
+// NormalizeWithOptions is Normalize with explicit options.
+func NormalizeWithOptions(input string, opts Options) (string, error) {
 	if input == "" {
 		return "", invalid("empty")
 	}
@@ -68,6 +85,9 @@ func Normalize(input string) (string, error) {
 	ascii = strings.ToLower(ascii)
 	if err := validateASCIIHostname(ascii); err != nil {
 		return "", err
+	}
+	if !opts.AllowSingleLabel && !strings.Contains(ascii, ".") {
+		return "", invalid("single-label names are not allowed")
 	}
 	return ascii, nil
 }

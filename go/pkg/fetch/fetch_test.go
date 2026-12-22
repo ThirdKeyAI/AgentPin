@@ -13,13 +13,42 @@ func serve(handler http.HandlerFunc) *httptest.Server {
 	return httptest.NewServer(handler)
 }
 
+// local returns a client with an explicit Transport: the documented opt-out
+// from the public-only address guard, needed to reach httptest servers.
+func local() *http.Client {
+	return &http.Client{Transport: http.DefaultTransport}
+}
+
+// Discovery, revocation and AgentCard fetches refuse non-public addresses
+// unless the caller supplies its own Transport.
+func TestDefaultClientRefusesNonPublicAddresses(t *testing.T) {
+	hits := 0
+	s := serve(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	defer s.Close()
+	for _, c := range []*http.Client{nil, {}, {Timeout: time.Second}, DefaultClient()} {
+		if _, _, err := JSONBounded(c, s.URL+"/doc.json", 0); err == nil {
+			t.Fatalf("loopback server reached with client %+v", c)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("server saw %d requests", hits)
+	}
+	if _, found, err := JSONBounded(local(), s.URL+"/doc.json", 0); err != nil || !found {
+		t.Fatalf("explicit transport: found=%v err=%v", found, err)
+	}
+}
+
 func TestFetchesSmallJSON(t *testing.T) {
 	s := serve(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = w.Write([]byte(`{"a":1}`))
 	})
 	defer s.Close()
-	body, found, err := JSONBounded(nil, s.URL+"/doc.json", 0)
+	body, found, err := JSONBounded(local(), s.URL+"/doc.json", 0)
 	if err != nil || !found || string(body) != `{"a":1}` {
 		t.Fatalf("body=%s found=%v err=%v", body, found, err)
 	}
@@ -37,7 +66,7 @@ func TestRejectsRedirect(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	})
 	defer s.Close()
-	for _, c := range []*http.Client{nil, {}} {
+	for _, c := range []*http.Client{local(), {Transport: http.DefaultTransport}} {
 		_, _, err := JSONBounded(c, s.URL+"/doc.json", 0)
 		if err == nil || !strings.Contains(err.Error(), "redirect rejected") {
 			t.Fatalf("expected redirect rejection, got %v", err)
@@ -53,7 +82,7 @@ func TestRejectsOversizedBody(t *testing.T) {
 		_, _ = w.Write([]byte(big))
 	})
 	defer s.Close()
-	if _, _, err := JSONBounded(nil, s.URL, 1024); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, _, err := JSONBounded(local(), s.URL, 1024); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("content-length cap: %v", err)
 	}
 	chunked := serve(func(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +96,7 @@ func TestRejectsOversizedBody(t *testing.T) {
 		}
 	})
 	defer chunked.Close()
-	if _, _, err := JSONBounded(nil, chunked.URL, 1024); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, _, err := JSONBounded(local(), chunked.URL, 1024); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("streaming cap: %v", err)
 	}
 }
@@ -79,7 +108,7 @@ func TestRejectsNonJSONContentType(t *testing.T) {
 		_, _ = w.Write([]byte(`{}`))
 	})
 	defer s.Close()
-	if _, _, err := JSONBounded(nil, s.URL, 0); err == nil || !strings.Contains(err.Error(), "not application/json") {
+	if _, _, err := JSONBounded(local(), s.URL, 0); err == nil || !strings.Contains(err.Error(), "not application/json") {
 		t.Fatalf("content type: %v", err)
 	}
 }
@@ -91,7 +120,7 @@ func TestTimesOut(t *testing.T) {
 	})
 	defer s.Close()
 	start := time.Now()
-	_, _, err := JSONBounded(&http.Client{Timeout: 200 * time.Millisecond}, s.URL, 0)
+	_, _, err := JSONBounded(&http.Client{Timeout: 200 * time.Millisecond, Transport: http.DefaultTransport}, s.URL, 0)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -105,7 +134,7 @@ func TestNotFoundIsNotFound(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	defer s.Close()
-	_, found, err := JSONBounded(nil, s.URL, 0)
+	_, found, err := JSONBounded(local(), s.URL, 0)
 	if err != nil || found {
 		t.Fatalf("found=%v err=%v", found, err)
 	}
@@ -116,7 +145,7 @@ func TestConnectionErrorsAreGeneric(t *testing.T) {
 	s := serve(func(w http.ResponseWriter, r *http.Request) {})
 	url := s.URL + "/doc.json"
 	s.Close()
-	_, _, err := JSONBounded(nil, url, 0)
+	_, _, err := JSONBounded(local(), url, 0)
 	if err == nil || err.Error() != "failed to fetch "+url {
 		t.Fatalf("got %v", err)
 	}
@@ -141,7 +170,7 @@ func TestIsNonPublic(t *testing.T) {
 }
 
 func TestBoundedRefusesLoopbackWhenPublicOnly(t *testing.T) {
-	if _, err := Bounded("http://127.0.0.1:9/", BoundedOptions{PublicOnly: true}); err == nil ||
+	if _, err := Bounded("http://127.0.0.1:9/", BoundedOptions{}); err == nil ||
 		!strings.Contains(err.Error(), "non-public") {
 		t.Fatalf("got %v", err)
 	}

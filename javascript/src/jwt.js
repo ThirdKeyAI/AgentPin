@@ -104,6 +104,9 @@ export function decodeJwtUnverified(jwt) {
     return { header, payload, signatureB64: parts[2] };
 }
 
+/** Maximum number of `delegation_chain` entries a credential may carry (spec `max_delegation_depth` upper bound). */
+export const MAX_DELEGATION_CHAIN_LEN = 3;
+
 /** Protocol version a credential's `agentpin_version` claim must carry. */
 export const CREDENTIAL_VERSION = '0.1';
 
@@ -178,6 +181,9 @@ export function validateClaims(payload) {
     }
     if (payload.delegation_chain !== undefined && payload.delegation_chain !== null) {
         if (!Array.isArray(payload.delegation_chain)) throw new MalformedCredentialError('delegation_chain must be an array');
+        if (payload.delegation_chain.length > MAX_DELEGATION_CHAIN_LEN) {
+            throw new MalformedCredentialError(`delegation_chain has more than ${MAX_DELEGATION_CHAIN_LEN} entries`);
+        }
         for (const att of payload.delegation_chain) {
             if (!isPlainObject(att)) throw new MalformedCredentialError('delegation_chain entries must be objects');
             for (const field of ['domain', 'role', 'agent_id', 'kid', 'attestation']) {

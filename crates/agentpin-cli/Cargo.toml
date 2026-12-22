@@ -16,7 +16,7 @@ path = "src/main.rs"
 agentpin = { path = "../agentpin", features = ["fetch"] }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1.0", features = ["full"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 chrono = "0.4"
 anyhow = "1.0"
 ed25519-dalek = "2.2"

@@ -147,6 +147,11 @@ def verify_chain_depth(chain_len: int, max_depths: List[int]) -> None:
     Raises:
         AgentPinError: if chain depth exceeds limits.
     """
+    # Fail closed on anything that is not a plain integer (a NaN or string
+    # depth would make the comparison below never trip).
+    for d in max_depths:
+        if not isinstance(d, int) or isinstance(d, bool) or d < 0:
+            raise AgentPinError(ErrorCode.DELEGATION_DEPTH_EXCEEDED, f"Invalid max_delegation_depth {d!r}")
     min_depth = min(max_depths) if max_depths else 0
     if chain_len > min_depth:
         raise AgentPinError(

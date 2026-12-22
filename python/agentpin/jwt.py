@@ -7,6 +7,8 @@ import re
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, EllipticCurvePrivateKey, EllipticCurvePublicKey
 
+from . import strict_json
+
 REQUIRED_ALG = "ES256"
 REQUIRED_TYP = "agentpin-credential+jwt"
 
@@ -66,8 +68,9 @@ def decode_jwt_unverified(jwt_str: str) -> tuple:
     if len(parts) != 3:
         raise ValueError("JWT must have 3 parts")
 
-    header = json.loads(base64url_decode(parts[0]))
-    payload = json.loads(base64url_decode(parts[1]))
+    # NaN/Infinity literals are rejected: they defeat numeric bounds.
+    header = strict_json.loads(base64url_decode(parts[0]))
+    payload = strict_json.loads(base64url_decode(parts[1]))
 
     if not isinstance(header, dict):
         raise ValueError("JWT header is not a JSON object")
@@ -86,6 +89,11 @@ def decode_jwt_unverified(jwt_str: str) -> tuple:
 
     return header, payload, parts[2]
 
+
+MAX_DELEGATION_CHAIN_LEN = 3
+"""Longest ``delegation_chain`` a credential may carry (``max_delegation_depth``
+is at most 3, spec §4.3). Longer chains are rejected at parse time, before
+any attester document is fetched."""
 
 CREDENTIAL_VERSION = "0.1"
 """Protocol version a credential's ``agentpin_version`` claim must carry."""
@@ -156,6 +164,10 @@ def validate_claims(payload: object) -> None:
     if chain is not None:
         if not isinstance(chain, list):
             raise MalformedCredentialError("delegation_chain must be an array")
+        if len(chain) > MAX_DELEGATION_CHAIN_LEN:
+            raise MalformedCredentialError(
+                f"delegation_chain has {len(chain)} entries, maximum is {MAX_DELEGATION_CHAIN_LEN}"
+            )
         for att in chain:
             if not isinstance(att, dict):
                 raise MalformedCredentialError("delegation_chain entries must be objects")

@@ -84,6 +84,12 @@ pub fn decode_jwt_unverified(jwt: &str) -> Result<(JwtHeader, JwtPayload, String
 /// Protocol version a credential's `agentpin_version` claim must carry.
 pub const CREDENTIAL_VERSION: &str = "0.1";
 
+/// Maximum number of `delegation_chain` entries a credential may carry.
+/// `max_delegation_depth` is at most 3 (spec §4.3), so a longer chain can
+/// never verify; rejecting it at parse time bounds the work (and the
+/// outbound fetches) a single credential can cause.
+pub const MAX_DELEGATION_CHAIN_LEN: usize = 3;
+
 /// Validate claim values that serde cannot express: non-empty identifiers,
 /// non-negative timestamps, `exp > iat`, a supported protocol version
 /// (AP-5, AP-14, AP-18).
@@ -122,6 +128,16 @@ pub fn validate_claims(payload: &JwtPayload) -> Result<(), Error> {
                 "cnf.jkt must be a base64url SHA-256 JWK thumbprint".to_string(),
             ));
         }
+    }
+    if payload
+        .delegation_chain
+        .as_ref()
+        .is_some_and(|c| c.len() > MAX_DELEGATION_CHAIN_LEN)
+    {
+        return Err(Error::MalformedCredential(format!(
+            "delegation_chain has more than {} entries",
+            MAX_DELEGATION_CHAIN_LEN
+        )));
     }
     if payload.agentpin_version != CREDENTIAL_VERSION {
         return Err(Error::MalformedCredential(format!(
@@ -322,5 +338,34 @@ mod tests {
         }
         let ok = format!("{{{},\"iat\":1,\"exp\":2}}", base);
         assert!(decode_jwt_unverified(&raw_jwt(&ok)).is_ok());
+    }
+
+    /// A chain longer than the largest possible max_delegation_depth is
+    /// rejected at parse time, before anything is fetched for it.
+    #[test]
+    fn test_delegation_chain_length_capped() {
+        let base = r#""iss":"example.com","sub":"urn:agentpin:example.com:a","jti":"j","agentpin_version":"0.1","capabilities":[],"iat":1,"exp":2"#;
+        let entry = |i: usize| {
+            format!(
+                r#"{{"domain":"d{}.example","role":"maker","agent_id":"a","kid":"k","attestation":"AAAA"}}"#,
+                i
+            )
+        };
+        let chain = |n: usize| (0..n).map(entry).collect::<Vec<_>>().join(",");
+        let at_cap = format!(
+            "{{{},\"delegation_chain\":[{}]}}",
+            base,
+            chain(MAX_DELEGATION_CHAIN_LEN)
+        );
+        assert!(decode_jwt_unverified(&raw_jwt(&at_cap)).is_ok());
+        let over = format!(
+            "{{{},\"delegation_chain\":[{}]}}",
+            base,
+            chain(MAX_DELEGATION_CHAIN_LEN + 1)
+        );
+        assert!(matches!(
+            decode_jwt_unverified(&raw_jwt(&over)).unwrap_err(),
+            Error::MalformedCredential(_)
+        ));
     }
 }

@@ -197,6 +197,10 @@ func (p *parser) top(f func() error) error {
 func ParseDictionary(s string) (Dictionary, error) {
 	p := &parser{s: s}
 	var d Dictionary
+	// Position of each key in d, so a repeated key is replaced in constant
+	// time; a linear search per member made parsing quadratic in the
+	// number of members.
+	index := map[string]int{}
 	err := p.top(func() error {
 		return p.commaSeparated(func() error {
 			key, err := p.key()
@@ -216,7 +220,12 @@ func ParseDictionary(s string) (Dictionary, error) {
 				}
 				m = Member{Item: &Item{Bare: Bool(true), Params: params}}
 			}
-			d.Set(key, m)
+			if i, ok := index[key]; ok {
+				d[i].Value = m
+			} else {
+				index[key] = len(d)
+				d = append(d, DictEntry{key, m})
+			}
 			return nil
 		})
 	})
@@ -319,8 +328,15 @@ func (p *parser) item() (Item, error) {
 	return Item{Bare: b, Params: params}, err
 }
 
+// paramIndexThreshold is the parameter count above which params() switches
+// from linear search to a map index.
+const paramIndexThreshold = 16
+
 func (p *parser) params() (Params, error) {
 	var ps Params
+	// Built only once there are enough parameters for the linear search in
+	// Set to matter (see ParseDictionary).
+	var index map[string]int
 	for p.peek() == ';' {
 		p.i++
 		p.sp()
@@ -335,7 +351,22 @@ func (p *parser) params() (Params, error) {
 				return nil, err
 			}
 		}
-		ps.Set(key, v)
+		if len(ps) < paramIndexThreshold {
+			ps.Set(key, v)
+			continue
+		}
+		if index == nil {
+			index = make(map[string]int, len(ps))
+			for i := range ps {
+				index[ps[i].Key] = i
+			}
+		}
+		if i, ok := index[key]; ok {
+			ps[i].Value = v
+		} else {
+			index[key] = len(ps)
+			ps = append(ps, Param{key, v})
+		}
 	}
 	return ps, nil
 }

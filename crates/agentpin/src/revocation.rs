@@ -142,9 +142,14 @@ pub fn sign_revocation_document(
     Ok(())
 }
 
+/// Clock skew tolerated when checking a revocation document's `updated_at`
+/// and the expiry of its signing key.
+pub const REVOCATION_CLOCK_SKEW_SECS: i64 = 60;
+
 /// Validate a revocation document against the discovery document it
-/// belongs to: wire version, entity binding, and (when present) its
-/// signature under a key from `discovery.public_keys`.
+/// belongs to: wire version, entity binding, an `updated_at` that is not in
+/// the future, and (when present) its signature under a usable key from
+/// `discovery.public_keys`.
 pub fn verify_revocation_document(
     doc: &RevocationDocument,
     discovery: &crate::types::discovery::DiscoveryDocument,
@@ -165,6 +170,17 @@ pub fn verify_revocation_document(
             doc.entity, discovery.entity
         )));
     }
+    // Spec §8.3: an updated_at that is unparsable or in the future (beyond
+    // clock skew) is invalid.
+    let now = Utc::now().timestamp();
+    let updated = chrono::DateTime::parse_from_rfc3339(&doc.updated_at).map_err(|_| {
+        Error::Revocation("Revocation document updated_at is not RFC 3339".to_string())
+    })?;
+    if updated.timestamp() > now + REVOCATION_CLOCK_SKEW_SECS {
+        return Err(Error::Revocation(
+            "Revocation document updated_at is in the future".to_string(),
+        ));
+    }
     if let Some(ref sig) = doc.signature {
         let kid = doc.kid.as_deref().ok_or_else(|| {
             Error::Revocation("Signed revocation document has no kid".to_string())
@@ -175,6 +191,11 @@ pub fn verify_revocation_document(
                 kid
             ))
         })?;
+        // The signing key must itself be usable: not expired, a signature
+        // key, verify permitted.
+        crate::verification::check_key_usable(jwk, now, REVOCATION_CLOCK_SKEW_SECS).map_err(
+            |e| Error::Revocation(format!("Revocation document signing key unusable: {}", e)),
+        )?;
         let vk = crate::jwk::jwk_to_verifying_key(jwk)?;
         let input = revocation_signing_input(doc)?;
         if !crate::crypto::verify_bytes(&vk, &input, sig)? {
@@ -291,6 +312,45 @@ mod tests {
         assert!(check_revocation_freshness(&doc, 3600).is_err());
         doc.updated_at = "yesterday".to_string();
         assert!(check_revocation_freshness(&doc, 3600).is_err());
+    }
+
+    /// Spec §8.3: an updated_at in the future (beyond clock skew) or one
+    /// that does not parse makes the document invalid.
+    #[test]
+    fn test_future_updated_at_rejected() {
+        let kp = crate::crypto::generate_key_pair().unwrap();
+        let jwk = crate::jwk::pem_to_jwk(&kp.public_key_pem, "k1").unwrap();
+        let discovery = discovery_with(jwk, "example.com");
+        let mut doc = build_revocation_document("example.com");
+        doc.updated_at = (Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        assert!(verify_revocation_document(&doc, &discovery).is_ok());
+        doc.updated_at = (Utc::now() + chrono::Duration::seconds(3600)).to_rfc3339();
+        assert!(verify_revocation_document(&doc, &discovery).is_err());
+        doc.updated_at = "yesterday".to_string();
+        assert!(verify_revocation_document(&doc, &discovery).is_err());
+    }
+
+    /// A revocation document signed by an expired or non-signature key is
+    /// rejected even though the signature itself verifies.
+    #[test]
+    fn test_revocation_signing_key_must_be_usable() {
+        let kp = crate::crypto::generate_key_pair().unwrap();
+        let sk = crate::crypto::load_signing_key(&kp.private_key_pem).unwrap();
+        let jwk = crate::jwk::pem_to_jwk(&kp.public_key_pem, "k1").unwrap();
+        let mut doc = build_revocation_document("example.com");
+        sign_revocation_document(&mut doc, &sk, "k1").unwrap();
+
+        let mut expired = jwk.clone();
+        expired.exp = Some("2020-01-01T00:00:00Z".to_string());
+        assert!(verify_revocation_document(&doc, &discovery_with(expired, "example.com")).is_err());
+
+        let mut wrong_use = jwk.clone();
+        wrong_use.use_ = "enc".to_string();
+        assert!(
+            verify_revocation_document(&doc, &discovery_with(wrong_use, "example.com")).is_err()
+        );
+
+        assert!(verify_revocation_document(&doc, &discovery_with(jwk, "example.com")).is_ok());
     }
 
     /// AP-8: a revocation document using the wrong field names (the schema

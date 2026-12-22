@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
-from . import httpsig
+from . import httpsig, strict_json
 from .domain import normalize_domain
 from .httpsig import (
     ALG_ED25519,
@@ -247,7 +247,7 @@ class Directory:
         keys (EC, short RSA, bad values) are skipped; more than
         :data:`MAX_DIRECTORY_KEYS` entries is an error."""
         try:
-            raw = json.loads(body)
+            raw = strict_json.loads(body)
         except (ValueError, TypeError):
             raise _wba_err("key directory is not a JWK Set") from None
         if not isinstance(raw, dict) or not isinstance(raw.get("keys"), list):
@@ -658,6 +658,10 @@ def _candidates(req: HttpRequest, opts: VerifyOptions, now: int) -> Tuple[List[_
     return out, invalid
 
 
+#: Extra seconds a nonce is remembered past the signature's last valid second.
+NONCE_TTL_MARGIN_SECS = 2
+
+
 class _Outcome(Exception):
     def __init__(self, outcome: WbaOutcome) -> None:
         super().__init__(outcome.reason)
@@ -674,7 +678,9 @@ def _check_nonce(c: _Candidate, opts: VerifyOptions, now: int) -> Optional[str]:
         return "signature has no nonce and replay protection is on"
     # Keep the nonce until the signature can no longer pass the expiry check.
     expires = c.sig.params.expires if c.sig.params.expires is not None else now
-    ttl = max(expires + opts.clock_skew_secs - now, 1)
+    # The margin covers the boundary second, where a signature is still
+    # accepted while a nonce recorded for exactly that long has just lapsed.
+    ttl = max(expires + opts.clock_skew_secs - now + NONCE_TTL_MARGIN_SECS, 1)
     try:
         fresh = store.check_and_record(f"{c.keyid} {nonce}", ttl)
     except Exception as e:

@@ -96,10 +96,11 @@ def test_rejects_endpoint_host_mismatch():
         resolver.resolve_discovery("example.com")
 
 
-def test_resolve_revocation_returns_none():
+def test_resolve_revocation_returns_none_when_default_endpoint_is_404():
     card = _signed_card_for("example.com")
     fetch = _stub_fetch({
         "https://example.com/.well-known/agent-card.json": _StubResponse(200, card),
+        "https://example.com/.well-known/agent-identity-revocations.json": _StubResponse(404),
     })
     resolver = A2aAgentCardResolver(require_discovery_binding=False, fetch=fetch)
     doc = resolver.resolve_discovery("example.com")

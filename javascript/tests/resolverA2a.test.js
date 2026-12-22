@@ -92,10 +92,11 @@ describe('A2aAgentCardResolver', () => {
         await assert.rejects(() => resolver.resolveDiscovery('example.com'), /mismatch/);
     });
 
-    it('resolveRevocation returns null', async () => {
+    it('resolveRevocation returns null when the default endpoint is a 404', async () => {
         const card = signedCardForDomain('example.com');
         const fetchImpl = stubFetch({
             'https://example.com/.well-known/agent-card.json': { status: 200, body: card },
+            'https://example.com/.well-known/agent-identity-revocations.json': { status: 404 },
         });
         const resolver = new A2aAgentCardResolver({ requireDiscoveryBinding: false, fetchImpl });
         const doc = await resolver.resolveDiscovery('example.com');

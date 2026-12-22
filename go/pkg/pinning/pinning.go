@@ -78,10 +78,26 @@ func (s *KeyPinStore) CheckAndPin(domain string, j *types.JWK) Result {
 //
 //   - First use: every key in docKeys (plus j) is pinned.
 //   - Known domain, j pinned: ResultMatched.
-//   - Known domain, j not pinned, but at least one other key in docKeys is
-//     already pinned: j is pinned and ResultRotated is returned.
-//   - Otherwise ResultChanged; nothing is modified.
+//   - Otherwise ResultChanged; nothing is modified. This includes a new key
+//     listed next to an already-pinned key: the discovery document is
+//     unsigned, so that alone does not prove the pinned key's holder
+//     approved the new key. Use CheckAndPinSetWithOptions to opt in to
+//     rotation continuity.
 func (s *KeyPinStore) CheckAndPinSet(domain string, j *types.JWK, docKeys []types.JWK) Result {
+	return s.CheckAndPinSetWithOptions(domain, j, docKeys, SetOptions{})
+}
+
+// SetOptions tunes CheckAndPinSetWithOptions. The zero value is strict.
+type SetOptions struct {
+	// AllowUnsignedRotation pins an unpinned key and returns ResultRotated
+	// when docKeys also lists an already-pinned key (spec §7.3 opt-in).
+	// Anyone able to serve the unsigned discovery document can then add a
+	// key, so enable this only when the document source is trusted.
+	AllowUnsignedRotation bool
+}
+
+// CheckAndPinSetWithOptions is CheckAndPinSet with explicit options.
+func (s *KeyPinStore) CheckAndPinSetWithOptions(domain string, j *types.JWK, docKeys []types.JWK, opts SetOptions) Result {
 	domain = pinKey(domain)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -107,6 +123,9 @@ func (s *KeyPinStore) CheckAndPinSet(domain string, j *types.JWK, docKeys []type
 		}
 	}
 
+	if !opts.AllowUnsignedRotation {
+		return ResultChanged
+	}
 	for i := range docKeys {
 		h := jwk.JWKThumbprint(&docKeys[i])
 		if h == hash {
@@ -235,7 +254,13 @@ func CheckPinning(store *KeyPinStore, domain string, j *types.JWK) (Result, erro
 // CheckPinningSet is CheckPinning over a validated document's key set; see
 // KeyPinStore.CheckAndPinSet.
 func CheckPinningSet(store *KeyPinStore, domain string, j *types.JWK, docKeys []types.JWK) (Result, error) {
-	r := store.CheckAndPinSet(domain, j, docKeys)
+	return CheckPinningSetWithOptions(store, domain, j, docKeys, SetOptions{})
+}
+
+// CheckPinningSetWithOptions is CheckPinningSet with explicit options; see
+// KeyPinStore.CheckAndPinSetWithOptions.
+func CheckPinningSetWithOptions(store *KeyPinStore, domain string, j *types.JWK, docKeys []types.JWK, opts SetOptions) (Result, error) {
+	r := store.CheckAndPinSetWithOptions(domain, j, docKeys, opts)
 	if r == ResultChanged {
 		return r, types.NewVerificationError(
 			types.ErrKeyPinMismatch,

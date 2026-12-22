@@ -207,9 +207,11 @@ func TestA2aResolverRejectsEndpointHostMismatch(t *testing.T) {
 	}
 }
 
-func TestA2aResolverRevocationReturnsNil(t *testing.T) {
+// Without a published revocation document (404 at the default endpoint)
+// the resolver reports "no revocations".
+func TestA2aResolverRevocationAbsent(t *testing.T) {
 	card := signedCardForDomain(t, "example.com")
-	server := serveCard(card, http.StatusOK)
+	server := serveCardAndDiscovery(card, nil)
 	defer server.Close()
 	resolver := resolverFor(server)
 	doc, err := resolver.ResolveDiscovery("example.com")
@@ -219,5 +221,79 @@ func TestA2aResolverRevocationReturnsNil(t *testing.T) {
 	rev, err := resolver.ResolveRevocation("example.com", doc)
 	if err != nil || rev != nil {
 		t.Fatalf("expected nil rev, got rev=%v err=%v", rev, err)
+	}
+}
+
+// serveBound serves a card, its authoritative discovery document and
+// (optionally) a revocation document at the document's revocation_endpoint.
+func serveBound(card types.A2aAgentCard, doc *types.DiscoveryDocument, rev *types.RevocationDocument) *httptest.Server {
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == A2aAgentCardPath:
+			_ = json.NewEncoder(w).Encode(card)
+		case r.URL.Path == "/.well-known/agent-identity.json":
+			_ = json.NewEncoder(w).Encode(doc)
+		case r.URL.Path == "/.well-known/agent-identity-revocations.json" && rev != nil:
+			_ = json.NewEncoder(w).Encode(rev)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+}
+
+// The AgentCard path must not drop what the authoritative discovery
+// document says: revocation data, key expiry and agent status.
+func TestA2aResolverCarriesAuthoritativeState(t *testing.T) {
+	card, kp := signedCardWithKey(t, "example.com")
+	pub, _ := crypto.LoadPublicKey(kp.PublicKeyPEM)
+	key := jwk.VerifyingKeyToJWK(pub, "kid-1")
+	suspended := types.AgentDeclaration{
+		AgentID: "urn:agentpin:example.com:test-agent", Name: "Test Agent",
+		Capabilities: []types.Capability{"read:*"}, Status: types.AgentSuspended,
+	}
+	authoritative := discovery.BuildDiscoveryDocument("example.com", types.EntityBoth,
+		[]types.JWK{key}, []types.AgentDeclaration{suspended}, 0, "2026-01-15T00:00:00Z")
+	rev := types.RevocationDocument{AgentpinVersion: "0.1", Entity: "example.com",
+		UpdatedAt:   "2026-01-15T00:00:00Z",
+		RevokedKeys: []types.RevokedKey{{Kid: "kid-1", RevokedAt: "2026-01-15T00:00:00Z", Reason: "key_compromise"}}}
+	srv := serveBound(card, &authoritative, &rev)
+	defer srv.Close()
+	r := resolverForBound(srv)
+	doc, err := r.ResolveDiscovery("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Agents[0].AgentID != suspended.AgentID || doc.Agents[0].Status != types.AgentSuspended {
+		t.Fatalf("agent status not taken from the authoritative document: %+v", doc.Agents[0])
+	}
+	if doc.RevocationEndpoint != authoritative.RevocationEndpoint {
+		t.Fatalf("revocation endpoint dropped: %q", doc.RevocationEndpoint)
+	}
+	got, err := r.ResolveRevocation("example.com", doc)
+	if err != nil || got == nil || len(got.RevokedKeys) != 1 {
+		t.Fatalf("revocation data dropped: rev=%+v err=%v", got, err)
+	}
+
+	// A declared revocation endpoint that cannot be fetched fails closed.
+	srvNoRev := serveBound(card, &authoritative, nil)
+	defer srvNoRev.Close()
+	r2 := resolverForBound(srvNoRev)
+	doc2, err := r2.ResolveDiscovery("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rev, err := r2.ResolveRevocation("example.com", doc2); err == nil {
+		t.Fatalf("unreachable revocation endpoint must be an error, got %+v", rev)
+	}
+
+	// An expired authoritative key makes the card unusable.
+	key.Exp = "2020-01-01T00:00:00Z"
+	expired := discovery.BuildDiscoveryDocument("example.com", types.EntityBoth,
+		[]types.JWK{key}, nil, 0, "2026-01-15T00:00:00Z")
+	srvExpired := serveBound(card, &expired, nil)
+	defer srvExpired.Close()
+	if _, err := resolverForBound(srvExpired).ResolveDiscovery("example.com"); err == nil {
+		t.Fatal("card bound to an expired key must be rejected")
 	}
 }

@@ -23,15 +23,18 @@ async fn main() -> anyhow::Result<()> {
     let config = ServerConfig::parse_args();
 
     // Load discovery document
-    let discovery_json = std::fs::read_to_string(&config.discovery)?;
-    let discovery: DiscoveryDocument = serde_json::from_str(&discovery_json)?;
+    let discovery_file = Arc::new(state::DocumentFile::new(&config.discovery));
+    let discovery: DiscoveryDocument = discovery_file.load()?;
     tracing::info!(entity = %discovery.entity, "Loaded discovery document");
 
     // Load optional revocation document
-    let revocation: Option<RevocationDocument> = match &config.revocation {
-        Some(path) => {
-            let json = std::fs::read_to_string(path)?;
-            let doc: RevocationDocument = serde_json::from_str(&json)?;
+    let revocation_file = config
+        .revocation
+        .as_ref()
+        .map(|path| Arc::new(state::DocumentFile::new(path)));
+    let revocation: Option<RevocationDocument> = match &revocation_file {
+        Some(file) => {
+            let doc: RevocationDocument = file.load()?;
             tracing::info!(entity = %doc.entity, "Loaded revocation document");
             Some(doc)
         }
@@ -72,6 +75,8 @@ async fn main() -> anyhow::Result<()> {
         discovery: Arc::new(RwLock::new(discovery)),
         revocation: Arc::new(RwLock::new(revocation)),
         wba,
+        discovery_file: Some(discovery_file),
+        revocation_file,
     };
 
     // Build router with security headers

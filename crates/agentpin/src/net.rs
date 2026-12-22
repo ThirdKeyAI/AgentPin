@@ -31,6 +31,13 @@ pub struct FetchOptions {
     pub timeout: Duration,
     /// Maximum accepted response body size in bytes.
     pub max_bytes: usize,
+    /// Refuse hosts that are or resolve to non-public addresses (default
+    /// true). The domain fetched comes from an unverified credential or
+    /// document, so without this a verifier can be steered at loopback,
+    /// private or link-local services. Only disable for tests against local
+    /// servers. Used by [`fetch_json_bounded`]; [`fetch_bounded`] takes the
+    /// choice as an argument.
+    pub public_only: bool,
 }
 
 impl Default for FetchOptions {
@@ -38,15 +45,35 @@ impl Default for FetchOptions {
         Self {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             max_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            public_only: true,
         }
     }
 }
 
-/// Build the shared client: no redirects, bounded timeout.
-pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, Error> {
-    reqwest::Client::builder()
+/// Build a client for one request to `url`: no redirects, bounded timeout
+/// and, with `public_only`, an address guard that refuses IP-literal hosts
+/// in non-public ranges and drops non-public addresses from DNS answers.
+fn build_client(url: &str, timeout: Duration, public_only: bool) -> Result<reqwest::Client, Error> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
+        .timeout(timeout);
+    if public_only {
+        let parsed =
+            url::Url::parse(url).map_err(|_| Error::Transport(format!("Invalid URL {}", url)))?;
+        let literal = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+            _ => None,
+        };
+        if literal.is_some_and(is_non_public) {
+            return Err(Error::Transport(format!(
+                "Refusing to fetch non-public address {}",
+                url
+            )));
+        }
+        builder = builder.dns_resolver(std::sync::Arc::new(PublicOnlyResolver));
+    }
+    builder
         .build()
         .map_err(|_| Error::Transport("HTTP client initialization failed".to_string()))
 }
@@ -66,10 +93,11 @@ fn is_json_content_type(value: Option<&reqwest::header::HeaderValue>) -> bool {
 
 /// GET `url` and return its body bytes, or `Ok(None)` on HTTP 404.
 ///
-/// Rejects redirects, non-success statuses, non-JSON content types and
-/// bodies larger than `opts.max_bytes`.
+/// Rejects redirects, non-success statuses, non-JSON content types,
+/// bodies larger than `opts.max_bytes` and, unless `opts.public_only` is
+/// off, hosts that are or resolve to non-public addresses.
 pub async fn fetch_json_bounded(url: &str, opts: &FetchOptions) -> Result<Option<Vec<u8>>, Error> {
-    let client = build_client(opts.timeout)?;
+    let client = build_client(url, opts.timeout, opts.public_only)?;
     let resp = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -203,28 +231,7 @@ pub async fn fetch_bounded(
     opts: &FetchOptions,
     public_only: bool,
 ) -> Result<FetchedResponse, Error> {
-    let parsed =
-        url::Url::parse(url).map_err(|_| Error::Transport(format!("Invalid URL {}", url)))?;
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(opts.timeout);
-    if public_only {
-        let literal = match parsed.host() {
-            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
-            _ => None,
-        };
-        if literal.is_some_and(is_non_public) {
-            return Err(Error::Transport(format!(
-                "Refusing to fetch non-public address {}",
-                url
-            )));
-        }
-        builder = builder.dns_resolver(std::sync::Arc::new(PublicOnlyResolver));
-    }
-    let client = builder
-        .build()
-        .map_err(|_| Error::Transport("HTTP client initialization failed".to_string()))?;
+    let client = build_client(url, opts.timeout, public_only)?;
     let mut resp = client
         .get(url)
         .header(reqwest::header::ACCEPT, accept)
@@ -281,6 +288,14 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    /// Options for the loopback test servers below.
+    fn local() -> FetchOptions {
+        FetchOptions {
+            public_only: false,
+            ..Default::default()
+        }
+    }
+
     /// Minimal one-shot HTTP/1.1 server returning a canned response.
     fn serve_once(response: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -319,10 +334,7 @@ mod tests {
             &[("Content-Type", "application/json; charset=utf-8")],
             b"{\"a\":1}",
         ));
-        let body = fetch_json_bounded(&url, &FetchOptions::default())
-            .await
-            .unwrap()
-            .unwrap();
+        let body = fetch_json_bounded(&url, &local()).await.unwrap().unwrap();
         assert_eq!(body, b"{\"a\":1}");
     }
 
@@ -337,7 +349,7 @@ mod tests {
             ],
             b"{}",
         ));
-        let err = fetch_json_bounded(&url, &FetchOptions::default())
+        let err = fetch_json_bounded(&url, &local())
             .await
             .unwrap_err()
             .to_string();
@@ -355,7 +367,7 @@ mod tests {
         ));
         let opts = FetchOptions {
             max_bytes: 1024,
-            ..Default::default()
+            ..local()
         };
         let err = fetch_json_bounded(&url, &opts)
             .await
@@ -377,7 +389,7 @@ mod tests {
         let url = serve_once(out);
         let opts = FetchOptions {
             max_bytes: 1024,
-            ..Default::default()
+            ..local()
         };
         let err = fetch_json_bounded(&url, &opts)
             .await
@@ -390,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_non_json_content_type() {
         let url = serve_once(response("200 OK", &[("Content-Type", "text/html")], b"{}"));
-        let err = fetch_json_bounded(&url, &FetchOptions::default())
+        let err = fetch_json_bounded(&url, &local())
             .await
             .unwrap_err()
             .to_string();
@@ -410,7 +422,7 @@ mod tests {
         let url = format!("http://{}/doc.json", addr);
         let opts = FetchOptions {
             timeout: Duration::from_millis(300),
-            ..Default::default()
+            ..local()
         };
         let start = std::time::Instant::now();
         assert!(fetch_json_bounded(&url, &opts).await.is_err());
@@ -462,6 +474,28 @@ mod tests {
         assert_eq!(ok.body, b"{}");
     }
 
+    /// The guard is on by default for discovery, revocation and AgentCard
+    /// fetches too.
+    #[tokio::test]
+    async fn json_fetch_refuses_loopback_by_default() {
+        let url = serve_once(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            b"{}",
+        ));
+        let err = fetch_json_bounded(&url, &FetchOptions::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-public"), "{}", err);
+        // A name that resolves only to loopback is refused as well.
+        let port = url.rsplit(':').next().unwrap();
+        let by_name = format!("http://localhost:{}", port);
+        assert!(fetch_json_bounded(&by_name, &FetchOptions::default())
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn not_found_is_none() {
         let url = serve_once(response(
@@ -469,10 +503,7 @@ mod tests {
             &[("Content-Type", "application/json")],
             b"{}",
         ));
-        assert!(fetch_json_bounded(&url, &FetchOptions::default())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(fetch_json_bounded(&url, &local()).await.unwrap().is_none());
     }
 
     /// Error strings never carry transport-level detail.
@@ -482,7 +513,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let url = format!("http://{}/doc.json", addr);
-        let err = fetch_json_bounded(&url, &FetchOptions::default())
+        let err = fetch_json_bounded(&url, &local())
             .await
             .unwrap_err()
             .to_string();

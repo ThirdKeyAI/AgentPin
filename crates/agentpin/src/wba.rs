@@ -170,8 +170,13 @@ impl Jwk {
                 // Minimal encodings only (RFC 7518 §6.3.1), so the
                 // thumbprint is well defined.
                 let minimal = |v: &[u8]| v.first().is_some_and(|b| *b != 0);
-                let bits = n.len() * 8 - n.first().map_or(8, |b| b.leading_zeros() as usize);
-                if !minimal(&n) || !minimal(&e) || e.len() > 4 || !(2048..=8192).contains(&bits) {
+                // Checked before the bit length: an empty modulus would
+                // underflow the subtraction below.
+                if !minimal(&n) || !minimal(&e) || e.len() > 4 {
+                    return Err(Error::InvalidKeyFormat);
+                }
+                let bits = n.len() * 8 - n[0].leading_zeros() as usize;
+                if !(2048..=8192).contains(&bits) {
                     return Err(Error::InvalidKeyFormat);
                 }
                 Ok(PublicKey::RsaPss { n, e })
@@ -748,6 +753,19 @@ pub(crate) fn finish(
     }
 }
 
+/// Extra seconds a nonce is remembered past the signature's last
+/// acceptable instant.
+pub const NONCE_TTL_MARGIN_SECS: i64 = 2;
+
+/// How long to remember the nonce of a signature expiring at `expires`.
+fn nonce_ttl_secs(expires: i64, clock_skew_secs: i64, now: i64) -> u64 {
+    expires
+        .saturating_add(clock_skew_secs)
+        .saturating_sub(now)
+        .saturating_add(NONCE_TTL_MARGIN_SECS)
+        .max(1) as u64
+}
+
 /// Record the nonce of a verified signature in `opts.nonce_store`.
 fn check_nonce(c: &Candidate, opts: &VerifyOptions, now: i64) -> Result<(), String> {
     let Some(store) = &opts.nonce_store else {
@@ -759,9 +777,11 @@ fn check_nonce(c: &Candidate, opts: &VerifyOptions, now: i64) -> Result<(), Stri
         .nonce
         .as_deref()
         .ok_or("signature has no nonce and replay protection is on")?;
-    // Keep the nonce until the signature can no longer pass the expiry check.
+    // Keep the nonce until the signature can no longer pass the expiry
+    // check, plus a margin so store and verifier clock granularity cannot
+    // leave a window in which the nonce is forgotten but still acceptable.
     let expires = c.sig.params.expires.unwrap_or(now);
-    let ttl = (expires + opts.clock_skew_secs - now).max(1) as u64;
+    let ttl = nonce_ttl_secs(expires, opts.clock_skew_secs, now);
     let fresh = store
         .check_and_record(
             &format!("{} {}", c.keyid, nonce),
@@ -1482,6 +1502,27 @@ mod tests {
             PublicKey::Ed25519(key.verifying_key())
         );
         assert!(load_signing_key("not a key").is_err());
+    }
+
+    #[test]
+    fn nonce_ttl_keeps_a_margin_past_expiry() {
+        // Signature acceptable until expires + skew; the nonce outlives it.
+        assert_eq!(nonce_ttl_secs(1_000, 60, 990), 72);
+        assert_eq!(nonce_ttl_secs(1_000, 0, 1_000), 2);
+        // Never zero, never negative, no overflow on hostile values.
+        assert_eq!(nonce_ttl_secs(0, 0, 1_000), 1);
+        assert!(nonce_ttl_secs(i64::MAX, i64::MAX, 0) > 0);
+    }
+
+    #[test]
+    fn rsa_key_with_empty_modulus_is_rejected_without_panicking() {
+        for n in ["", "AA", "AQ"] {
+            let jwk: Jwk = serde_json::from_value(serde_json::json!({
+                "kty": "RSA", "n": n, "e": "AQAB"
+            }))
+            .unwrap();
+            assert!(jwk.public_key().is_err(), "n = {:?}", n);
+        }
     }
 
     #[test]

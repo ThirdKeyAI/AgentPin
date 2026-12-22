@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -446,4 +447,53 @@ func TestNonceStoreRejectsReplays(t *testing.T) {
 	}
 	forged.URL = "https://origin.example/path?q=1"
 	expect(t, VerifyRequest(forged, store, opts), Verified)
+}
+
+type ttlRecorder struct{ ttl time.Duration }
+
+func (r *ttlRecorder) CheckAndRecord(_ string, ttl time.Duration) (bool, error) {
+	r.ttl = ttl
+	return true, nil
+}
+
+// The nonce is kept for a margin beyond the instant the signature stops
+// passing the expiry check, so a replay at that instant still finds it.
+func TestNonceKeptPastExpiryWithMargin(t *testing.T) {
+	key := gen(t)
+	rec := &ttlRecorder{}
+	opts := DefaultVerifyOptions()
+	opts.NonceStore = rec
+	opts.Now = time.Now().Unix()
+	o := VerifyRequest(signedRequest(t, key, DefaultSignOptions()), storeWith(t, key), opts)
+	expect(t, o, Verified)
+	want := time.Duration(o.Agent.Expires+opts.ClockSkewSecs-opts.Now+NonceTTLMarginSecs) * time.Second
+	if NonceTTLMarginSecs != 2 || rec.ttl != want {
+		t.Fatalf("nonce ttl %v, want %v", rec.ttl, want)
+	}
+}
+
+// DirectoryKeyStore is shared between request handlers; run with -race.
+func TestDirectoryKeyStoreConcurrentUse(t *testing.T) {
+	key := gen(t)
+	s := NewDirectoryKeyStore()
+	const agent = "https://agent.example/.well-known/http-message-signatures-directory"
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				if err := s.Insert(agent, DirectoryFromKeys(key.PublicKey())); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				_, _, _ = s.Lookup(agent, "k")
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -39,8 +39,8 @@ func respond(status int, headers []httpsig.Header, body []byte) func(http.Respon
 
 func localOpts() DirectoryFetchOptions {
 	o := DefaultDirectoryFetchOptions()
-	o.PublicOnly = false
-	o.RequireHTTPS = false
+	o.AllowNonPublic = true
+	o.AllowInsecureHTTP = true
 	return o
 }
 
@@ -139,13 +139,13 @@ func TestRefusesUnsafeDirectories(t *testing.T) {
 		t.Fatal("http accepted by default")
 	}
 	httpOK := DefaultDirectoryFetchOptions()
-	httpOK.RequireHTTPS = false
+	httpOK.AllowInsecureHTTP = true
 	if _, _, err := FetchDirectory(url, httpOK); err == nil {
-		t.Fatal("loopback accepted with PublicOnly")
+		t.Fatal("loopback accepted by default")
 	}
 	// A hostname resolving to loopback is refused at dial time.
 	if _, _, err := FetchDirectory(strings.Replace(url, "127.0.0.1", "localhost", 1), httpOK); err == nil {
-		t.Fatal("localhost accepted with PublicOnly")
+		t.Fatal("localhost accepted by default")
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("%d requests reached a refused server", hits.Load())
@@ -204,5 +204,81 @@ func TestTTLClamped(t *testing.T) {
 		if err != nil || ttl != want {
 			t.Errorf("%s: ttl %v, %v; want %v", cc, ttl, err, want)
 		}
+	}
+}
+
+// The zero value must be as strict as DefaultDirectoryFetchOptions.
+func TestZeroValueOptionsAreSecure(t *testing.T) {
+	url, hits := serve(t, respond(200, nil, []byte(`{"keys":[]}`)))
+	if _, _, err := FetchDirectory(url, DirectoryFetchOptions{}); err == nil || !strings.Contains(err.Error(), "not https") {
+		t.Fatalf("zero value accepted http: %v", err)
+	}
+	if _, _, err := FetchDirectory(url, DirectoryFetchOptions{AllowInsecureHTTP: true}); err == nil {
+		t.Fatal("zero value reached a loopback address")
+	}
+	if _, _, err := NewCachingDirectoryResolver(DirectoryFetchOptions{}).Lookup(url, "k"); err == nil {
+		t.Fatal("zero-value resolver accepted an http directory")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("%d requests reached a refused server", hits.Load())
+	}
+	if d := (DirectoryFetchOptions{}).withDefaults(); d != DefaultDirectoryFetchOptions() || d.MaxBytes != 64*1024 || d.MaxEntries != 256 {
+		t.Fatalf("zero value defaults: %+v", d)
+	}
+}
+
+// Unknown keyids must not trigger a fetch per request.
+func TestUnknownKeyidRefetchIsRateLimited(t *testing.T) {
+	key := gen(t)
+	body, _ := DirectoryFromKeys(key.PublicKey()).JSON()
+	url, hits := serve(t, respond(200, []httpsig.Header{{Name: "Content-Type", Value: DirectoryMediaType}}, body))
+	opts := localOpts()
+	opts.MinRefetchInterval = time.Hour
+	r := NewCachingDirectoryResolver(opts)
+	for i := 0; i < 5; i++ {
+		if _, found, err := r.Lookup(url, Thumbprint(gen(t).PublicKey())); err != nil || found {
+			t.Fatalf("unknown key %d: %v %v", i, found, err)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("%d fetches for 5 unknown keyids, want 1", hits.Load())
+	}
+	// Known keys are still served from the cache.
+	if _, found, err := r.Lookup(url, Thumbprint(key.PublicKey())); err != nil || !found {
+		t.Fatalf("known key: %v %v", found, err)
+	}
+	// Once the interval has passed, a miss refetches (the key may be new).
+	c := r.cache[url]
+	c.lastFetch = time.Now().Add(-2 * time.Hour)
+	r.cache[url] = c
+	if _, found, err := r.Lookup(url, Thumbprint(gen(t).PublicKey())); err != nil || found {
+		t.Fatalf("after interval: %v %v", found, err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("%d fetches, want 2", hits.Load())
+	}
+}
+
+// The cache is bounded; the entry that goes stale soonest is evicted.
+func TestDirectoryCacheIsBounded(t *testing.T) {
+	opts := localOpts()
+	opts.MaxEntries = 3
+	r := NewCachingDirectoryResolver(opts)
+	now := time.Now()
+	for i, name := range []string{"a", "b", "c", "d", "e"} {
+		r.store(name, cachedDirectory{dir: &Directory{}, freshUntil: now.Add(time.Duration(i+1) * time.Minute)})
+	}
+	if len(r.cache) != 3 {
+		t.Fatalf("%d entries, want 3", len(r.cache))
+	}
+	for _, gone := range []string{"a", "b"} {
+		if _, ok := r.cache[gone]; ok {
+			t.Fatalf("%q should have been evicted", gone)
+		}
+	}
+	// Replacing an existing entry evicts nothing.
+	r.store("e", cachedDirectory{dir: &Directory{}, freshUntil: now})
+	if len(r.cache) != 3 {
+		t.Fatalf("%d entries after replace, want 3", len(r.cache))
 	}
 }

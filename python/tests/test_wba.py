@@ -390,7 +390,7 @@ def test_nonce_store_ttl_and_key():
     opts = VerifyOptions(now=now, nonce_store=Recording())
     assert wba.verify_request(req, store_with(key), opts).verified
     nonce = httpsig.parse_signatures(req.headers)[0].params.nonce
-    assert seen == [(f"{wba.thumbprint(key.public_key())} {nonce}", 160)]
+    assert seen == [(f"{wba.thumbprint(key.public_key())} {nonce}", 162)]
 
     class Broken(InMemoryNonceStore):
         def check_and_record(self, nonce, ttl_seconds):

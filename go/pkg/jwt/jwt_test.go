@@ -207,3 +207,85 @@ func TestCnfJktValidation(t *testing.T) {
 		t.Fatal("cnf serialized when absent")
 	}
 }
+
+// rawJWT builds an unsigned-looking token from literal header and payload
+// JSON; DecodeJWTUnverified never checks the signature.
+func rawToken(header, payload string) string {
+	return Base64URLEncode([]byte(header)) + "." + Base64URLEncode([]byte(payload)) + ".AAAA"
+}
+
+const (
+	okHeader  = `{"alg":"ES256","typ":"agentpin-credential+jwt","kid":"k"}`
+	okPayload = `{"iss":"example.com","sub":"urn:agentpin:example.com:agent","iat":1738300800,"exp":1738304400,"jti":"j","agentpin_version":"0.1","capabilities":["read:data"]`
+)
+
+func TestDecodeRejectsCaseVariantAndDuplicateKeys(t *testing.T) {
+	if _, _, _, err := DecodeJWTUnverified(rawToken(okHeader, okPayload+"}")); err != nil {
+		t.Fatalf("baseline token rejected: %v", err)
+	}
+	payloads := map[string]string{
+		"case-variant claim":    okPayload + `,"EXP":9999999999}`,
+		"duplicate claim":       okPayload + `,"exp":9999999999}`,
+		"case-variant aud":      okPayload + `,"Aud":"*"}`,
+		"nested case variant":   okPayload + `,"cnf":{"JKT":"x"}}`,
+		"nested duplicate":      okPayload + `,"constraints":{"rate_limit":"1/hour","rate_limit":"9/hour"}}`,
+		"trailing data":         okPayload + `}{}`,
+		"payload not an object": `[1]`,
+	}
+	for name, p := range payloads {
+		_, _, _, err := DecodeJWTUnverified(rawToken(okHeader, p))
+		var mce *MalformedCredentialError
+		if !errors.As(err, &mce) {
+			t.Errorf("%s: want MalformedCredentialError, got %v", name, err)
+		}
+	}
+	headers := []string{
+		`{"alg":"ES256","typ":"agentpin-credential+jwt","kid":"k","ALG":"none"}`,
+		`{"alg":"ES256","typ":"agentpin-credential+jwt","kid":"k","kid":"other"}`,
+		`{"Alg":"ES256","typ":"agentpin-credential+jwt","kid":"k"}`,
+	}
+	for _, h := range headers {
+		if _, _, _, err := DecodeJWTUnverified(rawToken(h, okPayload+"}")); err == nil {
+			t.Errorf("header %s accepted", h)
+		}
+	}
+}
+
+func TestDecodeTracksAudPresence(t *testing.T) {
+	_, p, _, err := DecodeJWTUnverified(rawToken(okHeader, okPayload+`,"aud":""}`))
+	if err != nil || !p.AudPresent || p.Aud != "" {
+		t.Fatalf("empty aud: %+v, %v", p, err)
+	}
+	_, p, _, err = DecodeJWTUnverified(rawToken(okHeader, okPayload+"}"))
+	if err != nil || p.AudPresent {
+		t.Fatalf("absent aud: %+v, %v", p, err)
+	}
+}
+
+func TestDecodeCapsDelegationChainLength(t *testing.T) {
+	att := `{"domain":"maker.example","role":"maker","agent_id":"a","kid":"k","attestation":"s"}`
+	chain := func(n int) string {
+		return okPayload + `,"delegation_chain":[` + strings.TrimSuffix(strings.Repeat(att+",", n), ",") + `]}`
+	}
+	if _, _, _, err := DecodeJWTUnverified(rawToken(okHeader, chain(MaxDelegationChainLen))); err != nil {
+		t.Fatalf("chain of %d rejected: %v", MaxDelegationChainLen, err)
+	}
+	_, _, _, err := DecodeJWTUnverified(rawToken(okHeader, chain(MaxDelegationChainLen+1)))
+	var mce *MalformedCredentialError
+	if !errors.As(err, &mce) {
+		t.Fatalf("over-long chain: want MalformedCredentialError, got %v", err)
+	}
+}
+
+func TestBase64URLDecodeIsStrict(t *testing.T) {
+	if b, err := Base64URLDecode("AQ"); err != nil || len(b) != 1 || b[0] != 1 {
+		t.Fatalf("canonical input: %v %v", b, err)
+	}
+	// Padding, non-zero trailing bits and embedded line breaks all name the
+	// same bytes under a lenient decoder.
+	for _, s := range []string{"AQ==", "AR", "A\nQ", "A\rQ"} {
+		if _, err := Base64URLDecode(s); err == nil {
+			t.Errorf("%q accepted", s)
+		}
+	}
+}

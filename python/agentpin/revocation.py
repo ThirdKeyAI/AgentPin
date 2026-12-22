@@ -139,13 +139,20 @@ def verify_revocation_document(doc: dict, discovery: dict) -> None:
         doc_entity = normalize_domain(doc.get("entity"))
     except AgentPinError as e:
         raise AgentPinError(ErrorCode.DISCOVERY_INVALID, f"Invalid revocation entity: {e}") from None
-    disc_entity = normalize_domain(discovery.get("entity"))
+    disc_entity = normalize_domain(discovery.get("entity") if isinstance(discovery, dict) else None)
     if doc_entity != disc_entity:
         raise AgentPinError(
             ErrorCode.DISCOVERY_INVALID,
             f"Revocation document entity '{doc.get('entity')}' does not match discovery entity "
             f"'{discovery.get('entity')}'",
         )
+    # Spec §8.3: `updated_at` must be a timestamp that is not in the future
+    # (beyond clock skew). A future date would otherwise let a stale document
+    # pass any maximum-age check indefinitely.
+    updated = _parse_updated_at(doc)
+    ahead = (updated - datetime.now(timezone.utc)).total_seconds()
+    if ahead > REVOCATION_FUTURE_SKEW_SECS:
+        raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "Revocation document updated_at is in the future")
     # Structural check (AP-8): every entry must carry its identifying field.
     # An operator who publishes the wrong field name (e.g. "id") must get a
     # hard failure, not a document that silently never matches anything.
@@ -166,24 +173,50 @@ def verify_revocation_document(doc: dict, discovery: dict) -> None:
         kid = doc.get("kid")
         if not isinstance(kid, str) or not kid:
             raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "Signed revocation document has no kid")
-        jwk = next((k for k in discovery.get("public_keys", []) if k.get("kid") == kid), None)
+        from .discovery import find_key_by_kid
+        from .verification import check_key_usable
+
+        jwk = find_key_by_kid(discovery, kid)
         if jwk is None:
             raise AgentPinError(
                 ErrorCode.DISCOVERY_INVALID, f"Revocation document kid '{kid}' not found in discovery document"
             )
-        if not verify_signature(jwk_to_pem(jwk), revocation_signing_input(doc), str(doc.get("signature"))):
+        # The signing key must itself be usable: not expired, a signature key.
+        try:
+            check_key_usable(jwk, int(datetime.now(timezone.utc).timestamp()), REVOCATION_FUTURE_SKEW_SECS)
+        except AgentPinError as e:
+            raise AgentPinError(ErrorCode.DISCOVERY_INVALID, f"Revocation document signing key unusable: {e}") from None
+        try:
+            ok = verify_signature(jwk_to_pem(jwk), revocation_signing_input(doc), str(doc.get("signature")))
+        except AgentPinError:
+            raise
+        except Exception:
+            ok = False
+        if not ok:
             raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "Revocation document signature did not verify")
 
 
-def check_revocation_freshness(doc: dict, max_age_secs: int) -> None:
-    """Reject a document whose ``updated_at`` is unparsable or older than ``max_age_secs``."""
+#: Clock skew (seconds) tolerated on a revocation document's ``updated_at``
+#: and on its signing key's expiry.
+REVOCATION_FUTURE_SKEW_SECS = 60
+
+
+def _parse_updated_at(doc: dict) -> datetime:
     raw = doc.get("updated_at")
     try:
-        updated = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if not isinstance(raw, str):
+            raise ValueError("not a string")
+        updated = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except (ValueError, TypeError):
         raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "Revocation document updated_at is not RFC 3339") from None
     if updated.tzinfo is None:
         updated = updated.replace(tzinfo=timezone.utc)
+    return updated
+
+
+def check_revocation_freshness(doc: dict, max_age_secs: int) -> None:
+    """Reject a document whose ``updated_at`` is unparsable or older than ``max_age_secs``."""
+    updated = _parse_updated_at(doc)
     age = int((datetime.now(timezone.utc) - updated).total_seconds())
     if age > max_age_secs:
         raise AgentPinError(

@@ -114,13 +114,28 @@ describe('key set pinning and rotation continuity', () => {
         assert.strictEqual(store.checkAndPin('example.com', k2), PinningResult.MATCHED);
     });
 
-    test('rotation with continuity pins the new key', () => {
+    test('an unpinned key listed next to a pinned key is a mismatch by default', () => {
         const store = new KeyPinStore();
         const old = makeTestJwk('old', 'x-old');
         const fresh = makeTestJwk('new', 'x-new');
         store.checkAndPin('example.com', old);
-        assert.strictEqual(store.checkAndPinSet('example.com', fresh, [old, fresh]), PinningResult.ROTATED);
+        assert.strictEqual(store.checkAndPinSet('example.com', fresh, [old, fresh]), PinningResult.CHANGED);
+        assert.strictEqual(store.getDomain('example.com').pinned_keys.length, 1);
+        assert.throws(() => checkPinningSet(store, 'example.com', fresh, [old, fresh]), /changed since last pinned/);
+        assert.strictEqual(store.checkAndPinSet('example.com', fresh, [old, fresh], { allowUnsignedRotation: false }), PinningResult.CHANGED);
+    });
+
+    test('rotation with continuity pins the new key when allowUnsignedRotation is set', () => {
+        const store = new KeyPinStore();
+        const old = makeTestJwk('old', 'x-old');
+        const fresh = makeTestJwk('new', 'x-new');
+        store.checkAndPin('example.com', old);
+        const opts = { allowUnsignedRotation: true };
+        assert.strictEqual(store.checkAndPinSet('example.com', fresh, [old, fresh], opts), PinningResult.ROTATED);
         assert.strictEqual(store.checkAndPin('example.com', fresh), PinningResult.MATCHED);
+        // The opt-in still needs continuity.
+        const evil = makeTestJwk('evil', 'x-evil');
+        assert.strictEqual(store.checkAndPinSet('example.com', evil, [evil], opts), PinningResult.CHANGED);
     });
 
     test('rotation without continuity is a pin mismatch', () => {

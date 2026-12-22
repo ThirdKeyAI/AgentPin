@@ -42,6 +42,15 @@ pub struct DirectoryFetchOptions {
     /// Bounds applied to `max-age`.
     pub min_ttl: Duration,
     pub max_ttl: Duration,
+    /// Maximum number of directories [`CachingDirectoryResolver`] keeps
+    /// (default 256). The `Signature-Agent` URL is chosen by the client, so
+    /// the cache must not grow with the number of distinct URLs seen. When
+    /// full, the entry whose freshness expires soonest is evicted.
+    pub max_entries: usize,
+    /// Minimum time between fetches of one directory on behalf of keyids
+    /// its fresh cached copy does not contain (default 30 s). Without it
+    /// every request carrying an unknown keyid triggers an outbound fetch.
+    pub min_refetch_interval: Duration,
 }
 
 impl Default for DirectoryFetchOptions {
@@ -57,6 +66,8 @@ impl Default for DirectoryFetchOptions {
             default_ttl: Duration::from_secs(3600),
             min_ttl: Duration::from_secs(60),
             max_ttl: Duration::from_secs(86_400),
+            max_entries: 256,
+            min_refetch_interval: Duration::from_secs(30),
         }
     }
 }
@@ -132,6 +143,8 @@ pub trait AsyncKeyLookup: Send + Sync {
 struct Cached {
     directory: Directory,
     fresh_until: Instant,
+    /// When a fetch of this URL was last attempted.
+    last_attempt: Instant,
 }
 
 /// Fetches directories on demand and caches them per URL.
@@ -152,6 +165,56 @@ impl CachingDirectoryResolver {
         let cache = self.cache.lock().ok()?;
         let c = cache.get(url)?;
         (!fresh_only || c.fresh_until > Instant::now()).then(|| c.directory.clone())
+    }
+
+    /// `true` when `url` has a fresh cached copy that was fetched (or whose
+    /// refetch was attempted) within `min_refetch_interval`.
+    fn recently_attempted(&self, url: &str) -> bool {
+        let now = Instant::now();
+        self.cache.lock().ok().is_some_and(|cache| {
+            cache.get(url).is_some_and(|c| {
+                c.fresh_until > now
+                    && now.duration_since(c.last_attempt) < self.opts.min_refetch_interval
+            })
+        })
+    }
+
+    /// Store a fetched directory, evicting the entry closest to expiry when
+    /// the cache is full.
+    fn store(&self, url: String, directory: Directory, ttl: Duration) {
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        let cap = self.opts.max_entries.max(1);
+        while cache.len() >= cap && !cache.contains_key(&url) {
+            let Some(victim) = cache
+                .iter()
+                .min_by_key(|(_, c)| c.fresh_until)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&victim);
+        }
+        let now = Instant::now();
+        cache.insert(
+            url,
+            Cached {
+                directory,
+                fresh_until: now + ttl,
+                last_attempt: now,
+            },
+        );
+    }
+
+    /// Number of cached directories.
+    pub fn len(&self) -> usize {
+        self.cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// `true` when no directory is cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -176,27 +239,31 @@ impl AsyncKeyLookup for CachingDirectoryResolver {
             if let Some(k) = find_key(&dir, keyid, now, 60) {
                 return Ok(Some(k));
             }
+            // The fresh copy lacks this keyid. Refetch (the key may be
+            // new), but not more often than min_refetch_interval.
+            if self.recently_attempted(&url) {
+                return Ok(None);
+            }
         }
         match fetch_directory(&url, &self.opts).await {
             Ok((directory, ttl)) => {
                 let key = find_key(&directory, keyid, now, 60);
-                if let Ok(mut cache) = self.cache.lock() {
-                    cache.insert(
-                        url,
-                        Cached {
-                            directory,
-                            fresh_until: Instant::now() + ttl,
-                        },
-                    );
-                }
+                self.store(url, directory, ttl);
                 Ok(key)
             }
             // A failed fetch is not evidence: fall back to the last
             // resolved copy (§6.10).
-            Err(e) => match self.cached(&url, false) {
-                Some(dir) => Ok(find_key(&dir, keyid, now, 60)),
-                None => Err(e),
-            },
+            Err(e) => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    if let Some(c) = cache.get_mut(&url) {
+                        c.last_attempt = Instant::now();
+                    }
+                }
+                match self.cached(&url, false) {
+                    Some(dir) => Ok(find_key(&dir, keyid, now, 60)),
+                    None => Err(e),
+                }
+            }
         }
     }
 }
@@ -328,9 +395,53 @@ mod tests {
             Some(key.public_key())
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1, "second lookup is cached");
-        // A key the directory does not publish: resolved, not found.
+        // A key the directory does not publish: not found, and no refetch
+        // within min_refetch_interval however many unknown keyids arrive.
+        for _ in 0..3 {
+            let other = wba::thumbprint(&gen().public_key());
+            assert_eq!(resolver.lookup(&url, &other).await.unwrap(), None);
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "unknown keyids are rate limited"
+        );
+
+        // With the interval at zero an unknown keyid does refetch.
+        let eager = CachingDirectoryResolver::new(DirectoryFetchOptions {
+            min_refetch_interval: Duration::ZERO,
+            ..local_opts()
+        });
+        hits.store(0, Ordering::SeqCst);
         let other = wba::thumbprint(&gen().public_key());
-        assert_eq!(resolver.lookup(&url, &other).await.unwrap(), None);
+        assert_eq!(
+            eager.lookup(&url, &tp).await.unwrap(),
+            Some(key.public_key())
+        );
+        assert_eq!(eager.lookup(&url, &other).await.unwrap(), None);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// The cache holds at most max_entries directories; the one closest to
+    /// expiry is evicted first.
+    #[test]
+    fn cache_is_bounded() {
+        let resolver = CachingDirectoryResolver::new(DirectoryFetchOptions {
+            max_entries: 2,
+            ..local_opts()
+        });
+        let dir = || Directory::from_keys([&gen().public_key()]);
+        resolver.store("https://a.example/d".into(), dir(), Duration::from_secs(10));
+        resolver.store("https://b.example/d".into(), dir(), Duration::from_secs(30));
+        resolver.store("https://c.example/d".into(), dir(), Duration::from_secs(20));
+        assert_eq!(resolver.len(), 2);
+        assert!(resolver.cached("https://a.example/d", false).is_none());
+        assert!(resolver.cached("https://b.example/d", false).is_some());
+        assert!(resolver.cached("https://c.example/d", false).is_some());
+        // Replacing an existing entry evicts nothing.
+        resolver.store("https://b.example/d".into(), dir(), Duration::from_secs(5));
+        assert_eq!(resolver.len(), 2);
+        assert!(resolver.cached("https://c.example/d", false).is_some());
     }
 
     /// A failed refetch keeps the cached directory instead of evicting it.
@@ -345,6 +456,7 @@ mod tests {
             Cached {
                 directory: Directory::from_keys([&key.public_key()]),
                 fresh_until: Instant::now(),
+                last_attempt: Instant::now(),
             },
         );
         assert_eq!(

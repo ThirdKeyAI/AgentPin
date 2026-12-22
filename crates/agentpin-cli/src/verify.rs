@@ -6,7 +6,6 @@ use agentpin::pinning::KeyPinStore;
 use agentpin::resolver::{
     ChainResolver, DiscoveryResolver, LocalFileResolver, TrustBundleResolver,
 };
-use agentpin::types::bundle::TrustBundle;
 use agentpin::types::discovery::DiscoveryDocument;
 use agentpin::types::revocation::RevocationDocument;
 use agentpin::verification::{
@@ -51,9 +50,21 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub trust_bundle: Option<String>,
 
+    /// Path to a PEM public key the trust bundle must be signed with. When
+    /// omitted the bundle's expiry is still enforced but its signature is
+    /// not checked.
+    #[arg(long, requires = "trust_bundle")]
+    pub trust_bundle_key: Option<String>,
+
     /// Path to a directory containing discovery document files ({domain}.json)
     #[arg(long)]
     pub discovery_dir: Option<String>,
+
+    /// Accept a new signing key for a pinned domain when its discovery
+    /// document also lists an already-pinned key. Off by default: the
+    /// discovery document is unsigned, so this trusts whoever serves it.
+    #[arg(long)]
+    pub allow_unsigned_rotation: bool,
 }
 
 pub async fn run(args: VerifyArgs) -> anyhow::Result<()> {
@@ -75,11 +86,18 @@ pub async fn run(args: VerifyArgs) -> anyhow::Result<()> {
         _ => KeyPinStore::new(),
     };
 
-    let config = VerifierConfig::default();
+    let config = VerifierConfig {
+        allow_unsigned_rotation: args.allow_unsigned_rotation,
+        ..Default::default()
+    };
 
     let result = if args.trust_bundle.is_some() || args.discovery_dir.is_some() {
         // Resolver-based verification
-        let resolver = build_resolver(&args)?;
+        let resolver = build_resolver(
+            args.trust_bundle.as_deref(),
+            args.trust_bundle_key.as_deref(),
+            args.discovery_dir.as_deref(),
+        )?;
         verify_credential_with_resolver(
             &credential,
             resolver.as_ref(),
@@ -181,17 +199,30 @@ fn write_atomic(path: &std::path::Path, contents: &[u8], mode: u32) -> anyhow::R
     result
 }
 
-/// Build a sync resolver from the CLI flags.
-fn build_resolver(args: &VerifyArgs) -> anyhow::Result<Box<dyn DiscoveryResolver>> {
+/// Build a sync resolver from the CLI flags. A trust bundle is rejected
+/// when it has expired and, when `trust_bundle_key` is given, unless it is
+/// signed by that key.
+fn build_resolver(
+    trust_bundle: Option<&str>,
+    trust_bundle_key: Option<&str>,
+    discovery_dir: Option<&str>,
+) -> anyhow::Result<Box<dyn DiscoveryResolver>> {
     let mut resolvers: Vec<Box<dyn DiscoveryResolver>> = Vec::new();
 
-    if let Some(ref path) = args.trust_bundle {
+    if let Some(path) = trust_bundle {
         let json = fs::read_to_string(path)?;
-        let bundle: TrustBundle = serde_json::from_str(&json)?;
-        resolvers.push(Box::new(TrustBundleResolver::new(&bundle)));
+        let resolver = match trust_bundle_key {
+            Some(key_path) => {
+                let pem = fs::read_to_string(key_path)?;
+                let key = agentpin::crypto::load_verifying_key(&pem)?;
+                TrustBundleResolver::from_signed_json(&json, &key)?
+            }
+            None => TrustBundleResolver::from_json(&json)?,
+        };
+        resolvers.push(Box::new(resolver));
     }
 
-    if let Some(ref dir) = args.discovery_dir {
+    if let Some(dir) = discovery_dir {
         resolvers.push(Box::new(LocalFileResolver::new(
             std::path::Path::new(dir),
             None,
@@ -204,5 +235,55 @@ fn build_resolver(args: &VerifyArgs) -> anyhow::Result<Box<dyn DiscoveryResolver
         )),
         1 => Ok(resolvers.remove(0)),
         _ => Ok(Box::new(ChainResolver::new(resolvers))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentpin::types::bundle::TrustBundle;
+
+    fn write_bundle(dir: &std::path::Path, bundle: &TrustBundle) -> String {
+        let path = dir.join("bundle.json");
+        fs::write(&path, serde_json::to_string(bundle).unwrap()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn expired_trust_bundle_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bundle = TrustBundle::new("2026-01-01T00:00:00Z");
+        bundle.expires_at = Some("2026-01-02T00:00:00Z".to_string());
+        let path = write_bundle(dir.path(), &bundle);
+        let err = build_resolver(Some(&path), None, None).err().unwrap();
+        assert!(err.to_string().contains("expired"), "{}", err);
+
+        bundle.expires_at = Some("2999-01-01T00:00:00Z".to_string());
+        let path = write_bundle(dir.path(), &bundle);
+        assert!(build_resolver(Some(&path), None, None).is_ok());
+    }
+
+    #[test]
+    fn trust_bundle_key_requires_a_valid_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = agentpin::crypto::generate_key_pair().unwrap();
+        let key_path = dir.path().join("bundle.pub.pem");
+        fs::write(&key_path, &kp.public_key_pem).unwrap();
+        let key_path = key_path.to_string_lossy().into_owned();
+
+        let mut bundle = TrustBundle::new("2026-01-01T00:00:00Z");
+        let path = write_bundle(dir.path(), &bundle);
+        // Unsigned: fine without a key, refused with one.
+        assert!(build_resolver(Some(&path), None, None).is_ok());
+        assert!(build_resolver(Some(&path), Some(&key_path), None).is_err());
+
+        let sk = agentpin::crypto::load_signing_key(&kp.private_key_pem).unwrap();
+        agentpin::bundle::sign_trust_bundle(&mut bundle, &sk, "ops-1").unwrap();
+        let path = write_bundle(dir.path(), &bundle);
+        assert!(build_resolver(Some(&path), Some(&key_path), None).is_ok());
+
+        let other = agentpin::crypto::generate_key_pair().unwrap();
+        fs::write(&key_path, &other.public_key_pem).unwrap();
+        assert!(build_resolver(Some(&path), Some(&key_path), None).is_err());
     }
 }

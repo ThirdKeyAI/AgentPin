@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/ThirdKeyAi/agentpin/go/internal/version"
 	"github.com/ThirdKeyAi/agentpin/go/internal/weburl"
@@ -88,6 +89,37 @@ func ValidateDiscoveryDocument(doc *types.DiscoveryDocument, expectedEntity stri
 	}
 	if doc.MaxDelegationDepth > 3 {
 		return errors.New("max_delegation_depth must be 0-3")
+	}
+	return nil
+}
+
+// CheckKeyUsable rejects keys that are expired, not marked for signature
+// use, or whose key_ops exclude "verify" (spec §4.4; AP-20, AP-21). An
+// unparsable exp is a failure, not a pass.
+func CheckKeyUsable(kk *types.JWK, now, skew int64) error {
+	if kk.Exp != "" {
+		expDt, err := time.Parse(time.RFC3339, kk.Exp)
+		if err != nil {
+			return types.NewVerificationError(types.ErrKeyExpired, fmt.Sprintf("Key '%s' has an unparsable exp '%s'", kk.Kid, kk.Exp))
+		}
+		if expDt.Unix() < now-skew {
+			return types.NewVerificationError(types.ErrKeyExpired, fmt.Sprintf("Key '%s' has expired", kk.Kid))
+		}
+	}
+	if kk.Use != "sig" {
+		return types.NewVerificationError(types.ErrKeyNotFound, fmt.Sprintf("Key '%s' is not a signature key (use = '%s')", kk.Kid, kk.Use))
+	}
+	if kk.KeyOps != nil {
+		ok := false
+		for _, op := range kk.KeyOps {
+			if op == "verify" {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return types.NewVerificationError(types.ErrKeyNotFound, fmt.Sprintf("Key '%s' key_ops do not permit verify", kk.Kid))
+		}
 	}
 	return nil
 }

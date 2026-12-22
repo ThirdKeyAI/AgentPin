@@ -139,3 +139,39 @@ describe('gRPC transport', () => {
         assert.strictEqual(extracted, TEST_JWT);
     });
 });
+
+describe('Transport input limits', () => {
+    const isAgentPinError = { name: 'AgentPinError' };
+    const atCap = 'a'.repeat(8 * 1024);
+    const over = atCap + 'a';
+
+    test('credential at the 8 KiB cap is accepted', () => {
+        assert.strictEqual(httpExtractCredential('AgentPin ' + atCap), atCap);
+        assert.strictEqual(mcpExtractCredential(mcpFormatMetaField(atCap)), atCap);
+        assert.strictEqual(wsExtractCredential(wsFormatAuthMessage(atCap)), atCap);
+        assert.strictEqual(grpcExtractCredential(atCap), atCap);
+    });
+
+    test('credential over the cap is rejected', () => {
+        assert.throws(() => httpExtractCredential('AgentPin ' + over), isAgentPinError);
+        assert.throws(() => mcpExtractCredential(mcpFormatMetaField(over)), isAgentPinError);
+        assert.throws(() => wsExtractCredential(wsFormatAuthMessage(over)), isAgentPinError);
+        assert.throws(() => grpcExtractCredential(over), isAgentPinError);
+    });
+
+    test('non-object input raises AgentPinError, not TypeError', () => {
+        for (const meta of [null, undefined, 'x', 42, []]) {
+            assert.throws(() => mcpExtractCredential(meta), isAgentPinError);
+        }
+        for (const msg of ['null', '[]', '"x"', '42', null, {}]) {
+            assert.throws(() => wsExtractCredential(msg), isAgentPinError);
+        }
+        assert.throws(() => httpExtractCredential(undefined), isAgentPinError);
+        assert.throws(() => grpcExtractCredential({}), isAgentPinError);
+    });
+
+    test('inherited properties are not read as the MCP field', () => {
+        const meta = Object.create({ agentpin_credential: TEST_JWT });
+        assert.throws(() => mcpExtractCredential(meta), isAgentPinError);
+    });
+});

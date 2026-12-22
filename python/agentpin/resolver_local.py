@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from threading import RLock
 from typing import Any, Dict, Iterable, Optional
 
-from .a2a import extension_key_thumbprint, verify_agentpin_extension
+from .a2a import extension_key_thumbprint, validate_agent_card, verify_agentpin_extension
 from .discovery import AllowedDomains
 from .domain import https_url_host, normalize_domain
 from .jwk import jwk_thumbprint
@@ -54,22 +54,77 @@ def _slug(input_: str) -> str:
     return "".join(out).strip("-")
 
 
-def derive_discovery_from_card(card: dict) -> dict:
+#: Clock skew (seconds) tolerated when checking the card key's expiry.
+CARD_KEY_SKEW_SECS = 60
+
+
+def card_published_key(doc: Optional[dict], card: Optional[dict]) -> Optional[dict]:
+    """The entry of ``doc["public_keys"]`` whose RFC 7638 thumbprint equals
+    the card's extension key, or ``None`` (spec §4.10.4 step 5)."""
+    ext = card.get("agentpin") if isinstance(card, dict) else None
+    if not isinstance(ext, dict) or not isinstance(doc, dict) or not isinstance(doc.get("public_keys"), list):
+        return None
+    try:
+        tp = extension_key_thumbprint(ext)
+    except (KeyError, TypeError):
+        return None
+    for k in doc["public_keys"]:
+        try:
+            if isinstance(k, dict) and jwk_thumbprint(k) == tp:
+                return k
+        except (KeyError, TypeError):
+            continue
+    return None
+
+
+def derive_discovery_from_card(card: dict, authoritative: Optional[dict] = None) -> dict:
     """Derive a minimal discovery document from a signed A2A AgentCard.
 
-    The card's public-key JWK becomes the sole ``public_keys`` entry; the
-    card's name/description/version/skills become a single agent declaration
-    so the rest of the AgentPin verification stack (TOFU pinning, revocation,
-    capability validation) runs against AgentCards unchanged.
-    """
-    ext = card.get("agentpin")
-    if not ext:
-        raise AgentPinError(
-            ErrorCode.DISCOVERY_INVALID, "AgentCard has no agentpin extension"
-        )
-    domain = card_endpoint_host(card)
+    The card's name/description/version/skills become a single agent
+    declaration so the rest of the AgentPin verification stack (TOFU pinning,
+    revocation, capability validation) runs against AgentCards unchanged.
 
-    capabilities = [s["id"] for s in card.get("skills", [])]
+    ``authoritative`` is the discovery document of the card's endpoint
+    domain, when the caller has one. The card key must be published there and
+    usable (not expired, a signature key); the derived document then carries
+    *that* published JWK (with its ``kid`` and ``exp``), the authoritative
+    ``revocation_endpoint``, and the ``status`` the authoritative document
+    declares for the derived agent id (``active`` when it does not declare
+    it). Without ``authoritative`` there is no source for any of these: the
+    card's own JWK is used, no revocation endpoint is set and the agent is
+    reported ``active``, so the caller is vouching for the card.
+
+    Raises ``AgentPinError(DISCOVERY_INVALID)``.
+    """
+    validate_agent_card(card)
+    ext = card["agentpin"]
+    domain = card_endpoint_host(card)
+    agent_id = f"urn:agentpin:{domain}:{_slug(card['name'])}"
+
+    public_key = ext["public_key_jwk"]
+    status: str = AgentStatus.ACTIVE
+    revocation_endpoint = None
+    if authoritative is not None:
+        from .discovery import find_agent_by_id
+        from .verification import check_key_usable
+
+        published = card_published_key(authoritative, card)
+        if published is None:
+            raise AgentPinError(
+                ErrorCode.DISCOVERY_INVALID,
+                f"AgentCard key is not published in the discovery document for '{domain}'",
+            )
+        try:
+            check_key_usable(published, int(datetime.now(timezone.utc).timestamp()), CARD_KEY_SKEW_SECS)
+        except AgentPinError as e:
+            raise AgentPinError(ErrorCode.DISCOVERY_INVALID, f"AgentCard key for '{domain}' is unusable: {e}") from None
+        public_key = published
+        revocation_endpoint = authoritative.get("revocation_endpoint")
+        declared = find_agent_by_id(authoritative, agent_id)
+        if declared is not None:
+            status = declared.get("status")  # type: ignore[assignment]
+
+    capabilities = [s["id"] for s in card.get("skills") or []]
     allowed_domains = (card.get("capabilities") or {}).get("allowed_domains")
     constraints = (
         None
@@ -77,12 +132,11 @@ def derive_discovery_from_card(card: dict) -> dict:
         else {"allowed_domains": list(allowed_domains)}
     )
 
-    agent_id = f"urn:agentpin:{domain}:{_slug(card['name'])}"
     agent: Dict[str, object] = {
         "agent_id": agent_id,
         "name": card["name"],
         "capabilities": capabilities,
-        "status": AgentStatus.ACTIVE,
+        "status": status,
     }
     if card.get("description") is not None:
         agent["description"] = card["description"]
@@ -91,11 +145,11 @@ def derive_discovery_from_card(card: dict) -> dict:
     if constraints:
         agent["constraints"] = constraints
 
-    return {
+    doc: Dict[str, Any] = {
         "agentpin_version": "0.1",
         "entity": domain,
         "entity_type": EntityType.BOTH,
-        "public_keys": [ext["public_key_jwk"]],
+        "public_keys": [public_key],
         "agents": [agent],
         "a2a_endpoint": ext["agentpin_endpoint"],
         "max_delegation_depth": 0,
@@ -104,16 +158,15 @@ def derive_discovery_from_card(card: dict) -> dict:
         .isoformat()
         .replace("+00:00", "Z"),
     }
+    if revocation_endpoint is not None:
+        doc["revocation_endpoint"] = revocation_endpoint
+    return doc
 
 
 def card_key_published_in(doc: Optional[dict], card: Optional[dict]) -> bool:
     """``True`` when the card's extension key appears, by RFC 7638 thumbprint,
     in ``doc["public_keys"]`` (spec §4.10.4 step 5)."""
-    ext = card.get("agentpin") if isinstance(card, dict) else None
-    if not ext or not isinstance(doc, dict) or not isinstance(doc.get("public_keys"), list):
-        return False
-    tp = extension_key_thumbprint(ext)
-    return any(isinstance(k, dict) and jwk_thumbprint(k) == tp for k in doc["public_keys"])
+    return card_published_key(doc, card) is not None
 
 
 class LocalAgentCardStore:
@@ -147,7 +200,6 @@ class LocalAgentCardStore:
         unanchored: bool = False,
     ) -> None:
         self._cards: Dict[str, dict] = {}
-        self._docs: Dict[str, dict] = {}
         self._lock = RLock()
         self._unanchored = bool(unanchored)
         self._resolver = resolver
@@ -162,18 +214,23 @@ class LocalAgentCardStore:
                 )
             self._trusted.add(thumbprint)
 
-    def _check_anchor(self, card: dict, domain: str) -> None:
+    def _derive(self, card: dict, domain: str) -> dict:
+        """Check the trust anchor for ``card`` and derive its discovery
+        document. A resolver anchor is consulted every time, so a key that
+        was removed or has expired, and an agent that was suspended, take
+        effect on the next verification rather than at the next registration.
+        """
         tp = extension_key_thumbprint(card["agentpin"])
         if self._unanchored:
-            return
+            return derive_discovery_from_card(card)
         if self._resolver is not None:
-            doc = self._resolver.resolve_discovery(domain)
-            if not card_key_published_in(doc, card):
+            authoritative = self._resolver.resolve_discovery(domain)
+            if not card_key_published_in(authoritative, card):
                 raise AgentPinError(
                     ErrorCode.DISCOVERY_INVALID,
                     f"AgentCard key {tp} is not published in the discovery document for '{domain}'",
                 )
-            return
+            return derive_discovery_from_card(card, authoritative)
         with self._lock:
             trusted = tp in (self._trusted or set())
         if not trusted:
@@ -181,6 +238,7 @@ class LocalAgentCardStore:
                 ErrorCode.DISCOVERY_INVALID,
                 f"AgentCard key {tp} is not a trusted thumbprint for domain '{domain}'",
             )
+        return derive_discovery_from_card(card)
 
     def register(self, card: dict) -> None:
         """Register an AgentCard.
@@ -191,11 +249,9 @@ class LocalAgentCardStore:
         """
         verify_agentpin_extension(card)
         domain = card_endpoint_host(card)
-        self._check_anchor(card, domain)
-        doc = derive_discovery_from_card(card)
+        self._derive(card, domain)
         with self._lock:
             self._cards[domain] = card
-            self._docs[domain] = doc
 
     def register_for_domain(self, card: dict, expected_domain: str) -> None:
         """:meth:`register`, additionally requiring the card's endpoint host to
@@ -224,27 +280,44 @@ class LocalAgentCardStore:
     def resolve_discovery(self, domain: str) -> dict:
         """Resolve the derived discovery document for a domain.
 
+        With a resolver anchor the authoritative discovery document is
+        resolved again on every call: the card key must still be published
+        and usable, and the agent status is the one declared there.
+
         Raises ``AgentPinError(DISCOVERY_INVALID)`` when the domain isn't
-        registered.
+        registered or the anchor no longer accepts the card.
         """
+        key = _store_key(domain)
         with self._lock:
-            doc = self._docs.get(_store_key(domain))
-        if doc is None:
+            card = self._cards.get(key)
+        if card is None:
             raise AgentPinError(
                 ErrorCode.DISCOVERY_INVALID,
                 f"Domain '{domain}' not in LocalAgentCardStore",
             )
-        return doc
+        return self._derive(card, key)
 
-    def resolve_revocation(self, _domain: str, _discovery: dict) -> None:
-        """The store doesn't carry revocation data — pair with an HTTP/file
-        revocation resolver. Always returns ``None``."""
-        return None
+    def resolve_revocation(self, domain: str, _discovery: dict) -> Optional[dict]:
+        """Revocation data for ``domain``.
+
+        With a resolver anchor this is whatever the anchor resolver returns
+        for the authoritative discovery document. Thumbprint-allowlist and
+        unanchored stores have no authoritative source and return ``None``:
+        pair them with a chain resolver that supplies revocation documents.
+        """
+        resolve_revocation = getattr(self._resolver, "resolve_revocation", None)
+        if self._resolver is None or not callable(resolve_revocation):
+            return None
+        key = _store_key(domain)
+        with self._lock:
+            registered = key in self._cards
+        if not registered:
+            return None
+        return resolve_revocation(key, self._resolver.resolve_discovery(key))  # type: ignore[no-any-return]
 
     def remove(self, domain: str) -> bool:
         """Drop a registered AgentCard. Returns ``True`` when one was removed."""
         key = _store_key(domain)
         with self._lock:
             had = self._cards.pop(key, None) is not None
-            self._docs.pop(key, None)
         return had
