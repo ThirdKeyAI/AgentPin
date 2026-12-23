@@ -60,6 +60,13 @@ type VerifierConfig struct {
 	// credential is rejected with DELEGATION_INVALID (spec §6.1 step 10;
 	// AP-2, design issue 10).
 	AllowUnverifiedDelegation bool
+	// AllowUnsignedRotation accepts and pins a signing key that is not yet
+	// pinned when the discovery document also lists an already-pinned key
+	// (spec §7.3 rotation continuity, reported as key_pinning "rotated").
+	// Default false: discovery documents are unsigned, so anyone able to
+	// serve one could add a key; an unpinned key on a known domain is
+	// KEY_PIN_MISMATCH.
+	AllowUnsignedRotation bool
 }
 
 // DefaultVerifierConfig returns the default verifier configuration.
@@ -76,34 +83,10 @@ func DefaultVerifierConfig() VerifierConfig {
 const DefaultCredentialTTLMax uint64 = 86400
 
 // CheckKeyUsable rejects keys that are expired, not marked for signature
-// use, or whose key_ops exclude "verify" (spec §4.4; AP-20, AP-21). An
-// unparsable exp is a failure, not a pass.
+// use, or whose key_ops exclude "verify". It is discovery.CheckKeyUsable,
+// kept here for callers of earlier releases.
 func CheckKeyUsable(kk *types.JWK, now, skew int64) error {
-	if kk.Exp != "" {
-		expDt, err := time.Parse(time.RFC3339, kk.Exp)
-		if err != nil {
-			return types.NewVerificationError(types.ErrKeyExpired, fmt.Sprintf("Key '%s' has an unparsable exp '%s'", kk.Kid, kk.Exp))
-		}
-		if expDt.Unix() < now-skew {
-			return types.NewVerificationError(types.ErrKeyExpired, fmt.Sprintf("Key '%s' has expired", kk.Kid))
-		}
-	}
-	if kk.Use != "sig" {
-		return types.NewVerificationError(types.ErrKeyNotFound, fmt.Sprintf("Key '%s' is not a signature key (use = '%s')", kk.Kid, kk.Use))
-	}
-	if kk.KeyOps != nil {
-		ok := false
-		for _, op := range kk.KeyOps {
-			if op == "verify" {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return types.NewVerificationError(types.ErrKeyNotFound, fmt.Sprintf("Key '%s' key_ops do not permit verify", kk.Kid))
-		}
-	}
-	return nil
+	return discovery.CheckKeyUsable(kk, now, skew)
 }
 
 func verificationFailure(err error, fallback types.ErrorCode) Result {
@@ -229,6 +212,10 @@ func parseFailure(err error) Result {
 // delegation_chain cannot be verified; by default such a credential is
 // rejected. Use VerifyCredentialOfflineWithChain to supply the attesters'
 // documents (for example from a TrustBundleResolver).
+//
+// A key-bound credential (cnf.jkt) is only proven to belong to its
+// presenter by wba.VerifyBoundRequest; this function does not check
+// possession of the bound key.
 func VerifyCredentialOffline(
 	credentialJWT string,
 	disc *types.DiscoveryDocument,
@@ -441,9 +428,10 @@ func verifyCredentialCore(
 	}
 
 	// Step 8: TOFU key pinning. The whole validated key set is pinned on
-	// first use and a rotated key is accepted when the document still carries
-	// an already-pinned key (spec §7.2/§7.3).
-	pr, perr := pinning.CheckPinningSet(pinStore, issuer, kk, disc.PublicKeys)
+	// first use. A new key on a known domain is a mismatch unless the
+	// verifier opted in to unsigned rotation continuity (spec §7.3).
+	pr, perr := pinning.CheckPinningSetWithOptions(pinStore, issuer, kk, disc.PublicKeys,
+		pinning.SetOptions{AllowUnsignedRotation: config.AllowUnsignedRotation})
 	if perr != nil {
 		return failure(types.ErrKeyPinMismatch, fmt.Sprintf("Key for '%s' has changed since last pinned", issuer))
 	}
@@ -470,7 +458,9 @@ func verifyCredentialCore(
 
 	// Audience binding.
 	if audience != "" {
-		if payload.Aud != "" && payload.Aud != "*" && payload.Aud != audience {
+		// An aud claim that is present but empty is still a claim: it
+		// matches no verifier.
+		if (payload.AudPresent || payload.Aud != "") && payload.Aud != "*" && payload.Aud != audience {
 			return failure(
 				types.ErrAudienceMismatch,
 				fmt.Sprintf("Credential audience '%s' does not match verifier '%s'", payload.Aud, audience),
@@ -484,6 +474,10 @@ func verifyCredentialCore(
 // VerifyCredentialWithResolver decodes the credential to extract the issuer
 // domain, uses r to resolve discovery + revocation, and runs
 // VerifyCredentialOffline.
+//
+// A key-bound credential (cnf.jkt) is only proven to belong to its
+// presenter by wba.VerifyBoundRequest; this function does not check
+// possession of the bound key.
 func VerifyCredentialWithResolver(
 	credentialJWT string,
 	r resolver.DiscoveryResolver,

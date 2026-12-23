@@ -122,7 +122,20 @@ func TestRotationContinuityPinsNewKey(t *testing.T) {
 	s := NewKeyPinStore()
 	old, newKey := makeJWK("old", "x-old"), makeJWK("new", "x-new")
 	s.CheckAndPin("example.com", old)
-	if r := s.CheckAndPinSet("example.com", newKey, []types.JWK{*old, *newKey}); r != ResultRotated {
+	keys := []types.JWK{*old, *newKey}
+	// Default: listing a pinned key next to a new one proves nothing about
+	// an unsigned document, so the new key is a mismatch and is not pinned.
+	if r := s.CheckAndPinSet("example.com", newKey, keys); r != ResultChanged {
+		t.Fatalf("got %v, want changed by default", r)
+	}
+	if n := len(s.GetDomain("example.com").PinnedKeys); n != 1 {
+		t.Fatalf("new key pinned without opt-in (%d keys)", n)
+	}
+	if _, err := CheckPinningSet(s, "example.com", newKey, keys); err == nil {
+		t.Fatal("expected pin mismatch error by default")
+	}
+	// Opt-in restores rotation continuity.
+	if r := s.CheckAndPinSetWithOptions("example.com", newKey, keys, SetOptions{AllowUnsignedRotation: true}); r != ResultRotated {
 		t.Fatalf("got %v, want rotated", r)
 	}
 	if r := s.CheckAndPin("example.com", newKey); r != ResultMatched {

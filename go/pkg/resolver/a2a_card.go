@@ -99,20 +99,24 @@ func (r *A2aAgentCardResolver) ResolveDiscovery(rawDomain string) (*types.Discov
 		)
 	}
 	// Spec §4.10.4 step 5 (AP-4): bind the card to the AgentPin identity by
-	// requiring its key in the authoritative discovery document.
+	// requiring its key in the authoritative discovery document. The derived
+	// document takes the key (with its exp), the revocation endpoint and
+	// the agent status from that document.
+	var doc types.DiscoveryDocument
 	if !r.SkipDiscoveryBinding {
 		authoritative, err := discovery.FetchDiscoveryDocument(r.Client, domainName)
 		if err != nil {
 			return nil, types.NewVerificationError(types.ErrDiscoveryFetchFailed, err.Error())
 		}
-		if !CardKeyPublishedIn(authoritative, &card) {
-			return nil, types.NewVerificationError(types.ErrDiscoveryInvalid,
-				fmt.Sprintf("AgentCard key for %s is not published in the domain's discovery document", domainName))
+		doc, err = DeriveBoundDiscoveryFromCard(&card, authoritative)
+		if err != nil {
+			return nil, err
 		}
-	}
-	doc, err := DeriveDiscoveryFromCard(&card)
-	if err != nil {
-		return nil, err
+	} else {
+		doc, err = DeriveDiscoveryFromCard(&card)
+		if err != nil {
+			return nil, err
+		}
 	}
 	r.mu.Lock()
 	r.lastCard = &card
@@ -121,9 +125,13 @@ func (r *A2aAgentCardResolver) ResolveDiscovery(rawDomain string) (*types.Discov
 	return &doc, nil
 }
 
-// ResolveRevocation always returns (nil, nil) — A2A AgentCards do not carry
-// revocation data. Pair with a separate revocation resolver via
-// ChainResolver if revocation is required.
-func (r *A2aAgentCardResolver) ResolveRevocation(_ string, _ *types.DiscoveryDocument) (*types.RevocationDocument, error) {
-	return nil, nil
+// ResolveRevocation resolves the domain's revocation document exactly as
+// WellKnownResolver does: a revocation_endpoint declared by the
+// authoritative discovery document (carried into the derived document) is
+// fetched and fails closed on any error; without one the spec §8.1 default
+// endpoint is tried and a 404 there means "no revocations". An AgentCard
+// carries no revocation data of its own, so skipping this would let a
+// revoked credential, agent or key verify through the card path.
+func (r *A2aAgentCardResolver) ResolveRevocation(domainName string, doc *types.DiscoveryDocument) (*types.RevocationDocument, error) {
+	return (&WellKnownResolver{Client: r.Client}).ResolveRevocation(domainName, doc)
 }

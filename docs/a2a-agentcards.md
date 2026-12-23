@@ -156,6 +156,8 @@ doc = store.resolve_discovery("tarnover.com")       # returns the derived Discov
 
 A store built with no arguments has an empty allowlist and refuses every registration until `trust_thumbprint(...)` is called — an AgentCard is self-certifying, so without an anchor anyone who could call `register` could assert any domain. The store verifies the extension signature at `register` time and pre-derives a `DiscoveryDocument` so the rest of the AgentPin verification stack (TOFU pinning, revocation, capability validation) runs unchanged. Re-registering the same domain replaces the prior entry, which makes key rotation a single `register` call.
 
+A resolver-anchored store asks its resolver for the domain's discovery document on every lookup, not only at registration. The derived document lists the key as published there (so its `exp` applies), carries the `revocation_endpoint`, and takes the agent `status` the discovery document declares; the store also returns the resolver's revocation document. A thumbprint-anchored or unanchored store has no such source: it reports the agent as `active` and has no revocation data, so pair it with a resolver that supplies revocation documents.
+
 ### `A2aAgentCardResolver` — HTTPS pull
 
 For agents that publish their AgentCard at `.well-known/agent-card.json`:
@@ -168,6 +170,8 @@ const doc = await resolver.resolveDiscovery('tarnover.com');
 ```
 
 This fetches `https://tarnover.com/.well-known/agent-card.json` (no redirects, 10 s timeout, 1 MiB cap), verifies the extension, cross-checks that the embedded `agentpin_endpoint` host matches the fetched domain, then fetches `https://tarnover.com/.well-known/agent-identity.json` and requires the card key to be published there by thumbprint (spec §4.10.4 step 5) before returning a derived `DiscoveryDocument`. Pass `{ requireDiscoveryBinding: false }` (JS), `require_discovery_binding=False` (Python), `SkipDiscoveryBinding: true` (Go) or `.with_discovery_binding(false)` (Rust) only when another channel establishes the card's provenance. The original card is still accessible via `resolver.lastCard('tarnover.com')` if you need both shapes.
+
+With the discovery binding on, the published key must be usable (not expired, a signature key), and the derived document takes that key, the `revocation_endpoint` and the agent `status` from the discovery document. The resolver fetches the revocation document the same way the `.well-known` resolver does and fails closed when it is unreachable, so a revoked key, agent or credential is rejected on the AgentCard path too.
 
 ### Composing with the standard resolver chain
 

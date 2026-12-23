@@ -148,3 +148,50 @@ func TestTxtRecordNameStripsTrailingDot(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestOnlyMatchingKeyIsAnchoredWhenKeyAppended(t *testing.T) {
+	kp1, _ := crypto.GenerateKeyPair()
+	kp2, _ := crypto.GenerateKeyPair()
+	legit, _ := jwk.PEMToJWK(kp1.PublicKeyPEM, "legit")
+	added, _ := jwk.PEMToJWK(kp2.PublicKeyPEM, "added")
+	txt := &TxtRecord{Fingerprint: fpFor(legit)}
+	doc := discoveryDoc([]types.JWK{legit, added})
+
+	matched, err := MatchDnsKeys(doc, txt)
+	if err != nil || len(matched) != 1 || matched[0] != "legit" {
+		t.Fatalf("matched = %v, err = %v", matched, err)
+	}
+	if err := VerifyDnsSigningKey(doc, txt, "legit"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kid := range []string{"added", "absent"} {
+		if err := VerifyDnsSigningKey(doc, txt, kid); err == nil {
+			t.Fatalf("kid %q must not be DNS-anchored", kid)
+		}
+	}
+	// A second key reusing the anchored kid must not ride on the match.
+	shadow := added
+	shadow.Kid = "legit"
+	if err := VerifyDnsSigningKey(discoveryDoc([]types.JWK{legit, shadow}), txt, "legit"); err == nil {
+		t.Fatal("duplicate kid with a different key must fail")
+	}
+}
+
+func TestSelectTxtRecord(t *testing.T) {
+	for _, value := range []string{"V=agentpin1; fp=sha256:abc", "v = agentpin1 ; fp = sha256:abc"} {
+		r, err := SelectTxtRecord([]string{"v=spf1 -all", value})
+		if err != nil || r == nil || r.Fingerprint != "sha256:abc" {
+			t.Fatalf("%q: record = %v, err = %v", value, r, err)
+		}
+	}
+	for _, values := range [][]string{nil, {"v=spf1 -all"}} {
+		if r, err := SelectTxtRecord(values); r != nil || err != nil {
+			t.Fatalf("%v: want absent, got %v, %v", values, r, err)
+		}
+	}
+	for _, value := range []string{"v=agentpin1", "v = agentpin9; fp=sha256:abc"} {
+		if _, err := SelectTxtRecord([]string{value}); err == nil {
+			t.Fatalf("%q: malformed AgentPin record must be an error", value)
+		}
+	}
+}

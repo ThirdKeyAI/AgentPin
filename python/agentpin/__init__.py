@@ -8,6 +8,7 @@ from .a2a import (
     capability_to_skill,
     extension_key_thumbprint,
     sign_agent_card,
+    validate_agent_card,
     verify_agentpin_extension,
 )
 from .bundle import (
@@ -34,6 +35,7 @@ from .constraint import (
     domain_pattern_matches,
     merge_constraints,
     parse_rate_limit,
+    validate_constraints,
 )
 from .credential import (
     issue_bound_credential,
@@ -73,8 +75,10 @@ from .discovery import (
 from .dns import (
     fetch_dns_txt,
     parse_txt_record,
+    select_txt_record,
     txt_record_name,
     verify_dns_match,
+    verify_dns_signing_key,
 )
 from .domain import (
     default_revocation_endpoint,
@@ -100,6 +104,7 @@ from .jwk import (
 )
 from .jwt import (
     CREDENTIAL_VERSION,
+    MAX_DELEGATION_CHAIN_LEN,
     MalformedCredentialError,
     base64url_decode,
     base64url_encode,
@@ -142,6 +147,7 @@ from .resolver_local import (
     LocalAgentCardStore,
     card_endpoint_host,
     card_key_published_in,
+    card_published_key,
     derive_discovery_from_card,
 )
 from .resolver_wba import (
@@ -298,6 +304,7 @@ __all__ = [
     "domain_pattern_matches",
     "constraints_subset_of",
     "merge_constraints",
+    "validate_constraints",
     # Credential
     "issue_credential",
     "issue_bound_credential",
@@ -328,11 +335,16 @@ __all__ = [
     "parse_txt_record",
     "txt_record_name",
     "verify_dns_match",
+    "verify_dns_signing_key",
+    "select_txt_record",
     # Resolvers (v0.3.0)
     "LocalAgentCardStore",
     "A2aAgentCardResolver",
     "card_endpoint_host",
     "card_key_published_in",
+    "card_published_key",
+    "validate_agent_card",
+    "MAX_DELEGATION_CHAIN_LEN",
     "derive_discovery_from_card",
     # Revocation
     "build_revocation_document",

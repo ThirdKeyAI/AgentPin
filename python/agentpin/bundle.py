@@ -9,9 +9,10 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from . import strict_json
 from .crypto import CTX_BUNDLE, domain_separated_input, sign_data, verify_signature
 from .domain import normalize_domain
-from .jwt import decode_jwt_unverified
+from .jwt import MalformedCredentialError, decode_jwt_unverified
 from .pinning import KeyPinStore
 from .types import AgentPinError, ErrorCode, VerificationResult, VerifierConfig
 from .verification import verify_credential_offline
@@ -37,8 +38,8 @@ def create_trust_bundle(created_at: Optional[str] = None) -> Dict[str, Any]:
 def find_bundle_discovery(bundle: Dict[str, Any], domain: str) -> Optional[Dict[str, Any]]:
     """Find a discovery document in a bundle by domain."""
     key = _bundle_key(domain)
-    for doc in bundle.get("documents", []):
-        if _bundle_key(doc.get("entity")) == key:
+    for doc in bundle.get("documents") or []:
+        if isinstance(doc, dict) and _bundle_key(doc.get("entity")) == key:
             return doc
     return None
 
@@ -46,8 +47,8 @@ def find_bundle_discovery(bundle: Dict[str, Any], domain: str) -> Optional[Dict[
 def find_bundle_revocation(bundle: Dict[str, Any], domain: str) -> Optional[Dict[str, Any]]:
     """Find a revocation document in a bundle by domain."""
     key = _bundle_key(domain)
-    for doc in bundle.get("revocations", []):
-        if _bundle_key(doc.get("entity")) == key:
+    for doc in bundle.get("revocations") or []:
+        if isinstance(doc, dict) and _bundle_key(doc.get("entity")) == key:
             return doc
     return None
 
@@ -55,7 +56,7 @@ def find_bundle_revocation(bundle: Dict[str, Any], domain: str) -> Optional[Dict
 def load_trust_bundle(path: str) -> Dict[str, Any]:
     """Load a trust bundle from a JSON file."""
     with open(path) as f:
-        return json.load(f)
+        return strict_json.loads(f.read())
 
 
 def save_trust_bundle(bundle: Dict[str, Any], path: str) -> None:
@@ -70,18 +71,41 @@ def verify_credential_with_bundle(
     pin_store: KeyPinStore,
     audience: Optional[str] = None,
     config: Optional[VerifierConfig] = None,
+    bundle_public_key_pem: Optional[str] = None,
 ) -> VerificationResult:
     """Verify a credential using a trust bundle for discovery.
 
     Extracts the issuer domain from the JWT, looks up the discovery and
     revocation documents from the bundle, then delegates to
     verify_credential_offline.
+
+    The bundle is rejected (DISCOVERY_INVALID) when its ``expires_at`` has
+    passed. With ``bundle_public_key_pem`` the bundle must also carry a valid
+    signature under that operator key (:func:`verify_trust_bundle`); without
+    it the signature is not checked and the caller vouches for where the
+    bundle came from.
     """
     if config is None:
         config = VerifierConfig()
 
     try:
+        if not isinstance(bundle, dict):
+            raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "Trust bundle is not an object")
+        if bundle_public_key_pem is not None:
+            verify_trust_bundle(bundle, bundle_public_key_pem)
+        else:
+            check_bundle_expiry(bundle)
+    except Exception as e:
+        return VerificationResult(
+            valid=False,
+            error_code=ErrorCode.DISCOVERY_INVALID,
+            error_message=f"Trust bundle rejected: {e}",
+        )
+
+    try:
         _header, payload, _sig = decode_jwt_unverified(credential_jwt)
+    except MalformedCredentialError as e:
+        return VerificationResult(valid=False, error_code=ErrorCode.MALFORMED_CREDENTIAL, error_message=e.reason)
     except Exception as e:
         return VerificationResult(
             valid=False,

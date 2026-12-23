@@ -98,6 +98,13 @@ func ConstraintsSubsetOf(discovery, credential *Constraints) bool {
 // of silently dropping it. An unparsable rate_limit on either side is an
 // error. Returns nil when neither side declares constraints.
 func MergeConstraints(discovery, credential *Constraints) (*Constraints, error) {
+	// An unknown data_classification_max has no rank; it must never compare
+	// as "narrower" than a known one.
+	for _, c := range []*Constraints{discovery, credential} {
+		if c != nil && c.DataClassificationMax != nil && c.DataClassificationMax.Order() < 0 {
+			return nil, fmt.Errorf("unknown data_classification_max '%s'", *c.DataClassificationMax)
+		}
+	}
 	switch {
 	case discovery == nil && credential == nil:
 		return nil, nil

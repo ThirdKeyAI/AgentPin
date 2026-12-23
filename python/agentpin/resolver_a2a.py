@@ -15,9 +15,10 @@ from typing import Any, Callable, Optional
 
 from .a2a import verify_agentpin_extension
 from .discovery import fetch_discovery_document
-from .domain import normalize_domain
+from .domain import default_revocation_endpoint, normalize_domain, validate_https_url_for_domain
 from .net import fetch_json_bounded
 from .resolver_local import card_endpoint_host, card_key_published_in, derive_discovery_from_card
+from .revocation import fetch_revocation_document, fetch_revocation_document_if_present
 from .types import AgentPinError, ErrorCode
 
 AGENT_CARD_PATH = "/.well-known/agent-card.json"
@@ -42,13 +43,18 @@ class A2aAgentCardResolver:
         timeout: float = DEFAULT_TIMEOUT_SECS,
         fetch: Optional[_FetchFn] = None,
         require_discovery_binding: bool = True,
+        public_only: bool = True,
     ) -> None:
         """``require_discovery_binding`` (default ``True``) implements spec
         §4.10.4 step 5: after the card signature verifies, the domain's
         ``.well-known/agent-identity.json`` is fetched and the card key must
         be published there by thumbprint (AP-4). Disable only when another
-        channel establishes the card's provenance."""
+        channel establishes the card's provenance.
+
+        ``public_only`` (default ``True``) refuses hosts that are or resolve
+        to non-public addresses; only disable it for tests."""
         self.timeout = timeout
+        self.public_only = public_only
         self._fetch = fetch
         self.require_discovery_binding = require_discovery_binding
         self._last_card: Optional[dict] = None
@@ -73,10 +79,7 @@ class A2aAgentCardResolver:
         # No redirects (spec §4.8.5), bounded timeout and body size (AP-7,
         # AP-13). An injected ``fetch`` callable is wrapped so the same
         # status/redirect/size rules apply to it.
-        if self._fetch is not None:
-            card = fetch_json_bounded(url, timeout=self.timeout, http_get_impl=self._wrapped_fetch)
-        else:
-            card = fetch_json_bounded(url, timeout=self.timeout)
+        card = fetch_json_bounded(url, **self._fetch_opts())
         if card is None:
             raise AgentPinError(ErrorCode.DISCOVERY_FETCH_FAILED, f"Failed to fetch {url}: HTTP 404")
         if not isinstance(card, dict):
@@ -94,28 +97,42 @@ class A2aAgentCardResolver:
 
         # Spec §4.10.4 step 5 (AP-4): bind the card to the AgentPin identity
         # by requiring its key in the authoritative discovery document.
+        # The matched key must be usable, and the derived document takes its
+        # key, revocation endpoint and agent status from the authoritative
+        # one, so expiry, revocation and suspension apply on this path too.
+        authoritative = None
         if self.require_discovery_binding:
-            if self._fetch is not None:
-                authoritative = fetch_discovery_document(
-                    domain, timeout=self.timeout, http_get_impl=self._wrapped_fetch
-                )
-            else:
-                authoritative = fetch_discovery_document(domain, timeout=self.timeout)
+            authoritative = fetch_discovery_document(domain, **self._fetch_opts())
             if not card_key_published_in(authoritative, card):
                 raise AgentPinError(
                     ErrorCode.DISCOVERY_INVALID,
                     f"AgentCard key for {domain} is not published in the domain's discovery document",
                 )
 
-        discovery = derive_discovery_from_card(card)
+        discovery = derive_discovery_from_card(card, authoritative)
         with self._lock:
             self._last_card = card
             self._last_domain = domain
         return discovery
 
-    def resolve_revocation(self, _domain: str, _discovery: dict) -> None:
-        """A2A AgentCards don't carry revocation data. Always returns ``None``."""
-        return None
+    def resolve_revocation(self, domain: str, discovery: dict) -> Optional[dict]:
+        """Fetch the domain's revocation document, exactly as the well-known
+        resolver does: a ``revocation_endpoint`` declared by the
+        (authoritative) discovery document is fetched and fails closed on any
+        error; when none is declared the spec §8.1 default URL is used and
+        only a 404 there means "no revocations" (``None``)."""
+        domain = normalize_domain(domain)
+        endpoint = discovery.get("revocation_endpoint") if isinstance(discovery, dict) else None
+        if endpoint:
+            validate_https_url_for_domain(endpoint, domain)
+            return fetch_revocation_document(endpoint, **self._fetch_opts())
+        return fetch_revocation_document_if_present(default_revocation_endpoint(domain), **self._fetch_opts())
+
+    def _fetch_opts(self) -> dict:
+        opts: dict = {"timeout": self.timeout, "public_only": self.public_only}
+        if self._fetch is not None:
+            opts["http_get_impl"] = self._wrapped_fetch
+        return opts
 
     def _wrapped_fetch(self, url: str, **_kwargs: Any) -> Any:
         """Adapt an injected ``fetch(url)`` callable (returning a

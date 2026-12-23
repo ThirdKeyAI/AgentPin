@@ -168,7 +168,27 @@ def verify_credential_offline(
     credential is rejected. Pass an object with a synchronous
     ``resolve_discovery(domain)`` (for example a trust bundle lookup) to
     verify chains offline.
+
+    Never raises on malformed input: a document that breaks the verifier in
+    an unforeseen way yields a DISCOVERY_INVALID result.
     """
+    try:
+        return _verify_credential_offline(
+            credential_jwt, discovery, revocation, pin_store, audience, config, chain_resolver
+        )
+    except Exception as e:
+        return _failure(ErrorCode.DISCOVERY_INVALID, f"Malformed document: {type(e).__name__}")
+
+
+def _verify_credential_offline(
+    credential_jwt: str,
+    discovery: dict,
+    revocation: Optional[dict],
+    pin_store: KeyPinStore,
+    audience: Optional[str],
+    config: Optional[VerifierConfig] = None,
+    chain_resolver: Optional[Any] = None,
+) -> VerificationResult:
     if config is None:
         config = VerifierConfig()
 
@@ -238,8 +258,10 @@ def verify_credential_offline(
         return _failure(ErrorCode.SIGNATURE_INVALID, f"JWT signature verification failed for kid '{header['kid']}'")
 
     # Step 6: Check revocation. The document must belong to this issuer and,
-    # when signed, verify under a discovery key (design issue 3).
-    if revocation:
+    # when signed, verify under a discovery key (design issue 3). Any
+    # document that was supplied is checked, including an empty object: `{}`
+    # is malformed, not "no revocations".
+    if revocation is not None:
         try:
             verify_revocation_document(revocation, discovery)
         except AgentPinError as e:
@@ -340,10 +362,12 @@ def verify_credential_offline(
             )
 
     # Step 11: TOFU key pinning. The whole validated key set is pinned on
-    # first use and a rotated key is accepted when the document still carries
-    # an already-pinned key (spec §7.2/§7.3).
+    # first use. An unpinned key on a known domain is a mismatch unless the
+    # verifier opted in to allow_unsigned_rotation (spec §7.3).
     try:
-        pin_result = check_pinning_set(pin_store, issuer, jwk, discovery.get("public_keys") or [])
+        pin_result = check_pinning_set(
+            pin_store, issuer, jwk, discovery.get("public_keys") or [], config.allow_unsigned_rotation
+        )
         if pin_result == PinningResult.FIRST_USE:
             result.key_pinning = {"status": "first_use", "first_seen": datetime.now(timezone.utc).isoformat()}
         elif pin_result == PinningResult.ROTATED:
@@ -358,9 +382,10 @@ def verify_credential_offline(
     except AgentPinError:
         return _failure(ErrorCode.KEY_PIN_MISMATCH, f"Key for '{issuer}' has changed since last pinned")
 
-    # Step 12: Check audience
-    if audience and payload.get("aud"):
-        cred_aud = payload["aud"]
+    # Step 12: Check audience. A present `aud` claim, including the empty
+    # string, must be "*" or equal the verifier's audience.
+    cred_aud = payload.get("aud")
+    if audience is not None and cred_aud is not None:
         if cred_aud != "*" and cred_aud != audience:
             return _failure(
                 ErrorCode.AUDIENCE_MISMATCH,
@@ -376,7 +401,24 @@ def verify_credential(
     audience: Optional[str],
     config: Optional[VerifierConfig] = None,
 ) -> VerificationResult:
-    """Online verification that fetches discovery/revocation documents."""
+    """Online verification that fetches discovery/revocation documents.
+
+    This proves the credential only. A key-bound credential (one carrying
+    ``cnf.jkt``) is a bearer token here: proof that the presenter holds the
+    bound key comes only from :func:`agentpin.wba.verify_bound_request`.
+    """
+    try:
+        return _verify_credential(credential_jwt, pin_store, audience, config)
+    except Exception as e:
+        return _failure(ErrorCode.DISCOVERY_INVALID, f"Malformed document: {type(e).__name__}")
+
+
+def _verify_credential(
+    credential_jwt: str,
+    pin_store: KeyPinStore,
+    audience: Optional[str],
+    config: Optional[VerifierConfig] = None,
+) -> VerificationResult:
     if config is None:
         config = VerifierConfig()
 
@@ -418,33 +460,22 @@ def verify_credential(
         except Exception:
             return _failure(ErrorCode.DISCOVERY_FETCH_FAILED, "Revocation endpoint unreachable (fail-closed)")
 
-    # Pre-resolve the discovery documents of every delegation attester so the
-    # chain can be verified by the synchronous core (AP-2).
+    # Attester discovery documents are fetched on demand by the core at step
+    # 10, that is only after the credential signature has verified under the
+    # issuer's key (step 5). An unauthenticated token can therefore not make
+    # the verifier fetch from hosts of its choosing; the chain length itself
+    # is capped at parse time (MAX_DELEGATION_CHAIN_LEN).
     chain_docs: Dict[str, dict] = {}
-    for att in payload.get("delegation_chain") or []:
-        try:
-            domain = normalize_domain(att.get("domain"))
-        except AgentPinError as e:
-            return _failure(ErrorCode.DELEGATION_INVALID, f"Delegation attester domain invalid: {e}")
-        if domain in chain_docs:
-            continue
-        try:
-            chain_docs[domain] = fetch_discovery_document(domain)
-        except Exception as e:
-            return _failure(
-                ErrorCode.DELEGATION_INVALID,
-                f"Cannot resolve discovery document for delegation attester '{domain}': {e}",
-            )
 
-    class _PreResolved:
+    class _OnDemand:
         def resolve_discovery(self, domain: str) -> dict:
-            doc = chain_docs.get(normalize_domain(domain))
-            if doc is None:
-                raise AgentPinError(ErrorCode.DISCOVERY_FETCH_FAILED, f"Domain '{domain}' not pre-resolved")
-            return doc
+            key = normalize_domain(domain)
+            if key not in chain_docs:
+                chain_docs[key] = fetch_discovery_document(key)
+            return chain_docs[key]
 
     return verify_credential_offline(
-        credential_jwt, discovery, revocation, pin_store, audience, config, chain_resolver=_PreResolved()
+        credential_jwt, discovery, revocation, pin_store, audience, config, chain_resolver=_OnDemand()
     )
 
 
@@ -462,7 +493,23 @@ def verify_credential_with_resolver(
     document or ``None``); it also resolves delegation attesters. A failing
     revocation lookup fails closed. Mirrors the Rust
     ``verify_credential_with_resolver``.
+
+    Like :func:`verify_credential`, this does not prove possession of a
+    ``cnf.jkt``-bound key; use :func:`agentpin.wba.verify_bound_request`.
     """
+    try:
+        return _verify_credential_with_resolver(credential_jwt, resolver, pin_store, audience, config)
+    except Exception as e:
+        return _failure(ErrorCode.DISCOVERY_INVALID, f"Malformed document: {type(e).__name__}")
+
+
+def _verify_credential_with_resolver(
+    credential_jwt: str,
+    resolver: Any,
+    pin_store: KeyPinStore,
+    audience: Optional[str],
+    config: Optional[VerifierConfig] = None,
+) -> VerificationResult:
     try:
         _header, payload, _sig = decode_jwt_unverified(credential_jwt)
     except Exception as e:

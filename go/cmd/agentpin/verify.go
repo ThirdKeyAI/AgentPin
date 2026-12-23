@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -25,6 +26,8 @@ func runVerify(args []string) error {
 	offline := fs.Bool("offline", false, "Use offline-only verification")
 	trustBundlePath := fs.String("trust-bundle", "", "Trust bundle JSON file for resolver mode")
 	discoveryDir := fs.String("discovery-dir", "", "Directory of {domain}.json discovery files for resolver mode")
+	allowUnsignedRotation := fs.Bool("allow-unsigned-rotation", false,
+		"Pin a new key when the discovery document also lists an already-pinned key (the document is unsigned; off by default)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -43,15 +46,12 @@ func runVerify(args []string) error {
 		cred = strings.TrimSpace(string(data))
 	}
 
-	pinStore := pinning.NewKeyPinStore()
-	if *pinStorePath != "" {
-		if data, err := os.ReadFile(*pinStorePath); err == nil {
-			if err := pinStore.LoadFromJSON(data); err != nil {
-				return fmt.Errorf("load pin store: %w", err)
-			}
-		}
+	pinStore, err := loadPinStore(*pinStorePath)
+	if err != nil {
+		return err
 	}
 	cfg := verification.DefaultVerifierConfig()
+	cfg.AllowUnsignedRotation = *allowUnsignedRotation
 
 	var result verification.Result
 	if *trustBundlePath != "" || *discoveryDir != "" {
@@ -113,6 +113,28 @@ func runVerify(args []string) error {
 		os.Exit(1)
 	}
 	return nil
+}
+
+// loadPinStore reads the pin store at path. Only a missing file (or no
+// path) yields an empty store: any other read or parse error aborts, since
+// carrying on with an empty store would re-pin every domain on first use
+// and then overwrite the existing pins.
+func loadPinStore(path string) (*pinning.KeyPinStore, error) {
+	store := pinning.NewKeyPinStore()
+	if path == "" {
+		return store, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return store, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read pin store: %w", err)
+	}
+	if err := store.LoadFromJSON(data); err != nil {
+		return nil, fmt.Errorf("load pin store: %w", err)
+	}
+	return store, nil
 }
 
 func buildResolver(trustBundlePath, discoveryDir string) (resolver.DiscoveryResolver, error) {

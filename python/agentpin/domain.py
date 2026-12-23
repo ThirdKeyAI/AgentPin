@@ -44,7 +44,9 @@ def _looks_like_ipv4(host: str) -> bool:
     return len(parts) == 4 and all(p.isdigit() for p in parts)
 
 
-def _validate_ascii_hostname(host: str) -> None:
+def _validate_ascii_hostname(host: str, allow_single_label: bool = False) -> None:
+    if not allow_single_label and "." not in host:
+        raise _invalid("single-label names are not allowed")
     if len(host) > MAX_HOSTNAME_LEN:
         raise _invalid("hostname too long")
     if _looks_like_ipv4(host):
@@ -60,7 +62,7 @@ def _validate_ascii_hostname(host: str) -> None:
             raise _invalid("label contains characters outside [a-z0-9-]")
 
 
-def normalize_domain(value: object) -> str:
+def normalize_domain(value: object, *, allow_single_label: bool = False) -> str:
     """Normalize a domain name to its canonical lowercase A-label form.
 
     Exactly one trailing dot is removed; the name is lowercased and IDNA
@@ -68,6 +70,12 @@ def normalize_domain(value: object) -> str:
     userinfo, port, path, query, fragment, whitespace, control characters, IP
     literals, empty or over-long labels, leading/trailing hyphens). The result
     is safe as a pin-store key, file name component and URL host.
+
+    Single-label names (``localhost``, ``intranet``) are rejected: they are
+    resolved by the local search path, not the public DNS, and so can never
+    be a domain-anchored identity. ``allow_single_label=True`` accepts them
+    for development and tests; no verifier or resolver in this package sets
+    it.
 
     Raises ``AgentPinError(DISCOVERY_INVALID)`` on rejection.
     """
@@ -81,7 +89,7 @@ def normalize_domain(value: object) -> str:
     if not trimmed or trimmed.endswith("."):
         raise _invalid("empty label")
     host = _to_ascii(trimmed)
-    _validate_ascii_hostname(host)
+    _validate_ascii_hostname(host, allow_single_label)
     return host
 
 

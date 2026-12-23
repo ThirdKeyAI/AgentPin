@@ -225,6 +225,15 @@ func TestKeyRotationWithContinuityAccepted(t *testing.T) {
 		priv2, "test-2026-02", "example.com", "urn:agentpin:example.com:agent",
 		"verifier.com", []types.Capability{"read:data"}, nil, nil, 3600,
 	)
+	// Default: an unpinned key is a mismatch even next to a pinned one.
+	r0 := VerifyCredentialOffline(jwt2, f.discovery, f.revocation, f.pinStore, "verifier.com", f.cfg)
+	if r0.Valid || r0.ErrorCode != types.ErrKeyPinMismatch {
+		t.Fatalf("unsigned rotation accepted by default: %+v", r0)
+	}
+	if n := len(f.pinStore.GetDomain("example.com").PinnedKeys); n != 1 {
+		t.Fatalf("new key pinned without opt-in (%d keys)", n)
+	}
+	f.cfg.AllowUnsignedRotation = true
 	r2 := VerifyCredentialOffline(jwt2, f.discovery, f.revocation, f.pinStore, "verifier.com", f.cfg)
 	if !r2.Valid || r2.KeyPinning == nil || r2.KeyPinning.Status != "rotated" {
 		t.Fatalf("rotation with continuity rejected: %+v", r2)
@@ -699,5 +708,39 @@ func TestCapabilityTaxonomyEnforced(t *testing.T) {
 	custom.Agents[0].Capabilities = []types.Capability{"com.example.scan:target"}
 	if r := VerifyCredentialOffline(issue("com.example.scan:target"), &custom, nil, pinning.NewKeyPinStore(), "verifier.com", f.cfg); !r.Valid {
 		t.Fatalf("reverse-domain custom action should pass: %+v", r)
+	}
+}
+
+// signRaw signs literal payload JSON, for claims the typed encoder cannot
+// express (such as an empty aud).
+func signRaw(t *testing.T, priv *ecdsa.PrivateKey, kid, payload string) string {
+	t.Helper()
+	header := `{"alg":"ES256","typ":"agentpin-credential+jwt","kid":"` + kid + `"}`
+	input := jwt.Base64URLEncode([]byte(header)) + "." + jwt.Base64URLEncode([]byte(payload))
+	sigStd, err := crypto.SignBytes(priv, []byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := base64.StdEncoding.DecodeString(sigStd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input + "." + jwt.Base64URLEncode(der)
+}
+
+func TestEmptyAudienceClaimIsMismatch(t *testing.T) {
+	f := setup(t)
+	now := time.Now().Unix()
+	payload := fmt.Sprintf(
+		`{"iss":"example.com","sub":"urn:agentpin:example.com:agent","aud":"","iat":%d,"exp":%d,"jti":"empty-aud","agentpin_version":"0.1","capabilities":["read:data"]}`,
+		now, now+600)
+	cred := signRaw(t, f.priv, "test-2026-01", payload)
+	r := VerifyCredentialOffline(cred, f.discovery, f.revocation, f.pinStore, "verifier.com", f.cfg)
+	if r.Valid || r.ErrorCode != types.ErrAudienceMismatch {
+		t.Fatalf(`aud "" must not match a verifier audience: %+v`, r)
+	}
+	// Without a verifier audience the claim is not checked.
+	if r := VerifyCredentialOffline(cred, f.discovery, f.revocation, pinning.NewKeyPinStore(), "", f.cfg); !r.Valid {
+		t.Fatalf("no verifier audience: %+v", r)
 	}
 }

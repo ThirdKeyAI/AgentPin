@@ -1,6 +1,5 @@
 use std::fs;
 
-use chrono::Utc;
 use clap::Args;
 
 use agentpin::types::bundle::TrustBundle;
@@ -27,7 +26,7 @@ pub fn run(args: BundleArgs) -> anyhow::Result<()> {
         anyhow::bail!("At least one --discovery file is required");
     }
 
-    let mut bundle = TrustBundle::new(&Utc::now().to_rfc3339());
+    let mut bundle = TrustBundle::new(&agentpin::clock::now_rfc3339());
 
     for path in &args.discovery_files {
         let json = fs::read_to_string(path)?;

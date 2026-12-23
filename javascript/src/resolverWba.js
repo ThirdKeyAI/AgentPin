@@ -37,6 +37,20 @@ export function defaultDirectoryFetchOptions() {
         /** Bounds applied to `max-age`. */
         minTtlSecs: 60,
         maxTtlSecs: 86400,
+        /**
+         * Maximum number of cached directories. The `Signature-Agent` URL is
+         * chosen by the client, so the cache is bounded; when full, the
+         * entry whose freshness expires soonest is evicted.
+         */
+        maxEntries: 256,
+        /**
+         * Minimum time between fetches of one directory on behalf of keyids
+         * its fresh cached copy does not contain. Within the interval an
+         * unknown keyid is "not found" without a fetch, so a client cannot
+         * turn the verifier into a request generator against the directory
+         * host by cycling keyids.
+         */
+        minRefetchIntervalMs: 30000,
     };
 }
 
@@ -95,8 +109,23 @@ export class CachingDirectoryResolver {
     /** @param {object} [opts] - See `defaultDirectoryFetchOptions` */
     constructor(opts = {}) {
         this.opts = { ...defaultDirectoryFetchOptions(), ...opts };
-        /** @type {Map<string, { directory: object, freshUntil: number }>} url -> entry (ms) */
+        /** @type {Map<string, { directory: object, freshUntil: number, lastFetch: number }>} url -> entry (ms) */
         this._cache = new Map();
+    }
+
+    /** Insert or replace an entry, evicting the soonest-to-expire one when full. */
+    _store(url, entry) {
+        const max = Math.max(1, this.opts.maxEntries);
+        if (!this._cache.has(url)) {
+            while (this._cache.size >= max) {
+                let victim = null;
+                for (const [u, c] of this._cache) {
+                    if (victim === null || c.freshUntil < this._cache.get(victim).freshUntil) victim = u;
+                }
+                this._cache.delete(victim);
+            }
+        }
+        this._cache.set(url, entry);
     }
 
     _cached(url, freshOnly) {
@@ -119,7 +148,12 @@ export class CachingDirectoryResolver {
         if (fresh) {
             const k = findKey(fresh, keyid, now, 60);
             if (k) return k;
+            // Negative caching: the fresh copy lacks this keyid and the
+            // directory was fetched (or tried) moments ago.
+            if (Date.now() - this._cache.get(url).lastFetch < this.opts.minRefetchIntervalMs) return null;
         }
+        const existing = this._cache.get(url);
+        if (existing) existing.lastFetch = Date.now();
         let fetched;
         try {
             fetched = await fetchDirectory(url, this.opts);
@@ -129,7 +163,11 @@ export class CachingDirectoryResolver {
             if (stale) return findKey(stale, keyid, now, 60);
             throw e;
         }
-        this._cache.set(url, { directory: fetched.directory, freshUntil: Date.now() + fetched.ttlSecs * 1000 });
+        this._store(url, {
+            directory: fetched.directory,
+            freshUntil: Date.now() + fetched.ttlSecs * 1000,
+            lastFetch: Date.now(),
+        });
         return findKey(fetched.directory, keyid, now, 60);
     }
 }

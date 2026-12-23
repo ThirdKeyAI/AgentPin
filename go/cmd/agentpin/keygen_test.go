@@ -87,3 +87,29 @@ func TestVerifyCredentialArgumentIsLiteral(t *testing.T) {
 		t.Fatal("one of the flags is required")
 	}
 }
+
+// Only a missing pin store file means "start empty"; an unreadable or
+// corrupt one must stop the command instead of silently discarding pins.
+func TestLoadPinStoreIgnoresOnlyNotExist(t *testing.T) {
+	dir := t.TempDir()
+	if s, err := loadPinStore(""); err != nil || s == nil {
+		t.Fatalf("no path: %v", err)
+	}
+	if s, err := loadPinStore(filepath.Join(dir, "missing.json")); err != nil || s == nil {
+		t.Fatalf("missing file: %v", err)
+	}
+	// A directory is a read error that is not ErrNotExist.
+	if _, err := loadPinStore(dir); err == nil {
+		t.Fatal("unreadable pin store must be an error")
+	}
+	corrupt := filepath.Join(dir, "pins.json")
+	if err := os.WriteFile(corrupt, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadPinStore(corrupt); err == nil {
+		t.Fatal("corrupt pin store must be an error")
+	}
+	if err := runVerify([]string{"--credential", "x", "--pin-store", dir}); err == nil {
+		t.Fatal("verify must abort on an unreadable pin store")
+	}
+}

@@ -187,13 +187,18 @@ describe('verifyCredentialOffline', () => {
         assert.strictEqual(result2.error_code, ErrorCode.KEY_PIN_MISMATCH);
     });
 
-    test('key rotation with continuity accepted and pinned', () => {
+    test('key rotation with continuity accepted and pinned only with allowUnsignedRotation', () => {
         const f = setup();
         assert.ok(verifyCredentialOffline(f.jwt, f.discovery, f.revocation, f.pinStore, 'verifier.com', f.config).valid);
         const kp2 = generateKeyPair();
         f.discovery.public_keys = [...f.discovery.public_keys, pemToJwk(kp2.publicKeyPem, 'test-2026-02')];
         const jwt2 = issueCredential(kp2.privateKeyPem, 'test-2026-02', 'example.com',
             'urn:agentpin:example.com:agent', 'verifier.com', [new Capability('read:data')], null, null, 3600);
+        // Default: a new key next to a pinned one is a pin mismatch and is not pinned.
+        const r1 = verifyCredentialOffline(jwt2, f.discovery, f.revocation, f.pinStore, 'verifier.com', f.config);
+        assert.strictEqual(r1.error_code, ErrorCode.KEY_PIN_MISMATCH);
+        assert.strictEqual(f.pinStore.getDomain('example.com').pinned_keys.length, 1);
+        f.config = { ...f.config, allowUnsignedRotation: true };
         const r2 = verifyCredentialOffline(jwt2, f.discovery, f.revocation, f.pinStore, 'verifier.com', f.config);
         assert.ok(r2.valid, JSON.stringify(r2));
         assert.strictEqual(r2.key_pinning.status, 'rotated');

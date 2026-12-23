@@ -8,7 +8,9 @@ const PREFIX: &str = "AgentPin ";
 
 /// Extract the JWT from an `Authorization` header value.
 ///
-/// Expects the format `AgentPin <JWT>`. Returns the raw JWT string.
+/// Expects the format `AgentPin <JWT>`. Returns the raw JWT string. A
+/// credential longer than [`MAX_CREDENTIAL_LEN`](super::MAX_CREDENTIAL_LEN)
+/// is rejected.
 pub fn extract_credential(header_value: &str) -> Result<String, Error> {
     let jwt = header_value.strip_prefix(PREFIX).ok_or_else(|| {
         Error::Transport("Missing 'AgentPin ' prefix in Authorization header".into())
@@ -19,6 +21,7 @@ pub fn extract_credential(header_value: &str) -> Result<String, Error> {
             "Empty credential in Authorization header".into(),
         ));
     }
+    super::check_credential_len(jwt)?;
 
     Ok(jwt.to_string())
 }
@@ -58,5 +61,13 @@ mod tests {
         let header = format_authorization_header(jwt);
         let extracted = extract_credential(&header).unwrap();
         assert_eq!(extracted, jwt);
+    }
+
+    #[test]
+    fn test_extract_rejects_oversized_credential() {
+        let at_cap = "a".repeat(super::super::MAX_CREDENTIAL_LEN);
+        assert!(extract_credential(&format!("AgentPin {at_cap}")).is_ok());
+        let over = "a".repeat(super::super::MAX_CREDENTIAL_LEN + 1);
+        assert!(extract_credential(&format!("AgentPin {over}")).is_err());
     }
 }

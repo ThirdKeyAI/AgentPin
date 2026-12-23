@@ -20,7 +20,7 @@ export const PinningResult = Object.freeze({
     FIRST_USE: 'first_use',
     MATCHED: 'matched',
     CHANGED: 'changed',
-    /** Not pinned, but published next to an already-pinned key: pinned as a rotation (spec §7.2). */
+    /** Not pinned, but published next to an already-pinned key: pinned as a rotation (spec §7.2). Only with `allowUnsignedRotation`. */
     ROTATED: 'rotated',
 });
 
@@ -51,15 +51,22 @@ export class KeyPinStore {
      *
      * - First use: every key in `documentKeys` (plus `jwk`) is pinned.
      * - Known domain, `jwk` pinned: MATCHED.
-     * - Known domain, `jwk` not pinned, but another key in `documentKeys` is
-     *   already pinned: `jwk` is pinned and ROTATED is returned.
-     * - Otherwise CHANGED; nothing is modified.
+     * - Known domain, `jwk` not pinned: CHANGED; nothing is modified. This
+     *   holds even when `documentKeys` also lists an already-pinned key: the
+     *   discovery document is unsigned, so whoever can serve it could add a
+     *   key next to a pinned one.
+     * - Only with `allowUnsignedRotation: true` (opt-in): `jwk` not pinned
+     *   but another key in `documentKeys` is already pinned: `jwk` is pinned
+     *   and ROTATED is returned (spec §7.2 continuity). This trusts the
+     *   transport that delivered the document.
      * @param {string} domain
      * @param {object} jwk
      * @param {object[]} documentKeys
+     * @param {object} [opts]
+     * @param {boolean} [opts.allowUnsignedRotation=false]
      * @returns {string} One of PinningResult values
      */
-    checkAndPinSet(domain, jwk, documentKeys) {
+    checkAndPinSet(domain, jwk, documentKeys, opts = {}) {
         domain = pinKey(domain);
         const keyHash = jwkThumbprint(jwk);
         const now = new Date().toISOString();
@@ -77,6 +84,8 @@ export class KeyPinStore {
             existing.last_seen = now;
             return PinningResult.MATCHED;
         }
+
+        if (!(opts && opts.allowUnsignedRotation === true)) return PinningResult.CHANGED;
 
         const continuity = (documentKeys || []).some((k) => {
             const h = jwkThumbprint(k);
@@ -177,11 +186,13 @@ export function checkPinning(store, domain, jwk) {
  * @param {string} domain
  * @param {object} jwk
  * @param {object[]} documentKeys
+ * @param {object} [opts]
+ * @param {boolean} [opts.allowUnsignedRotation=false]
  * @returns {string} PinningResult value
  * @throws {AgentPinError}
  */
-export function checkPinningSet(store, domain, jwk, documentKeys) {
-    const result = store.checkAndPinSet(domain, jwk, documentKeys);
+export function checkPinningSet(store, domain, jwk, documentKeys, opts = {}) {
+    const result = store.checkAndPinSet(domain, jwk, documentKeys, opts);
     if (result === PinningResult.CHANGED) {
         throw new AgentPinError(
             ErrorCode.KEY_PIN_MISMATCH,

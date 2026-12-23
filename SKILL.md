@@ -277,9 +277,12 @@ The credential verification flow includes:
 
 Pins are keyed by the normalized domain (lowercase, trailing dot removed,
 IDNA). On first verification every key in the validated discovery document is
-pinned. A credential signed by an unpinned key is accepted only when the
-document still lists a pinned key (rotation continuity,
-`key_pinning.status: "rotated"`); otherwise it fails with `KEY_PIN_MISMATCH`.
+pinned. A credential signed by an unpinned key fails with `KEY_PIN_MISMATCH`,
+even when the document still lists a pinned key: the discovery document is
+unsigned, so its key list is not proof of a rotation. Pin a rotated key out
+of band (`add_key`, a trust bundle), or opt in to rotation continuity with
+`allow_unsigned_rotation` (`key_pinning.status: "rotated"`), which trusts
+whoever serves the discovery document.
 
 ### Delegation Chains
 

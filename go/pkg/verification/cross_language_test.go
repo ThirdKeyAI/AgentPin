@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ThirdKeyAi/agentpin/go/pkg/credential"
@@ -182,7 +183,8 @@ func TestCrossLang_JWT_RustGenerated_GoDecodeAndSignatureVerify(t *testing.T) {
 	// kid=example-2026-01) signed with the matching private key in
 	// testdata/. The JWT's exp may be in the past; we are testing only the
 	// header parsing + signature verification — not temporal validity.
-	jwtStr := string(loadFixture(t, "credential.jwt"))
+	// The fixture file ends with a newline, which is not part of the token.
+	jwtStr := strings.TrimSpace(string(loadFixture(t, "credential.jwt")))
 
 	// DecodeJWTUnverified MUST accept the Rust-generated header.
 	header, payload, _, err := jwt.DecodeJWTUnverified(jwtStr)

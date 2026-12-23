@@ -129,8 +129,13 @@ export function verifyAttestation(attestation, publicKeyPem, delegateeDomain, de
  * @throws {AgentPinError}
  */
 export function verifyChainDepth(chainLen, maxDepths) {
-    const minDepth = (maxDepths && maxDepths.length) ? Math.min(...maxDepths) : 0;
-    if (chainLen > minDepth) {
+    const depths = Array.isArray(maxDepths) ? maxDepths : [];
+    // A missing or non-integer depth would make the comparison below NaN
+    // (never true); treat it as "no delegation permitted".
+    const valid = Number.isInteger(chainLen) && chainLen >= 0 &&
+        depths.every((d) => Number.isInteger(d) && d >= 0);
+    const minDepth = (valid && depths.length) ? Math.min(...depths) : 0;
+    if (!valid || chainLen > minDepth) {
         throw new AgentPinError(
             ErrorCode.DELEGATION_DEPTH_EXCEEDED,
             `Delegation chain depth ${chainLen} exceeds minimum max_delegation_depth ${minDepth}`

@@ -69,7 +69,7 @@ describe('fetchJsonBounded', () => {
         const url = `http://127.0.0.1:${server.address().port}/doc.json`;
         const start = Date.now();
         try {
-            await assert.rejects(fetchJsonBounded(url, { timeoutMs: 300 }), (e) => e.message === `Failed to fetch ${url}`);
+            await assert.rejects(fetchJsonBounded(url, { timeoutMs: 300, publicOnly: false }), (e) => e.message === `Failed to fetch ${url}`);
             assert.ok(Date.now() - start < 2000, 'timeout not enforced');
         } finally {
             server.closeAllConnections?.();
@@ -85,7 +85,29 @@ describe('fetchJsonBounded', () => {
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
         const url = `http://127.0.0.1:${server.address().port}/doc.json`;
         try {
-            await assert.rejects(fetchJsonBounded(url, {}), /Failed to fetch|Redirect rejected/);
+            await assert.rejects(fetchJsonBounded(url, { publicOnly: false }), /Failed to fetch|Redirect rejected/);
+        } finally {
+            await new Promise((resolve) => server.close(resolve));
+        }
+    });
+
+    test('refuses non-public addresses by default', async () => {
+        let hits = 0;
+        const server = http.createServer((req, res) => {
+            hits++;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('{"a":1}');
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const url = `http://127.0.0.1:${server.address().port}/doc.json`;
+        try {
+            await assert.rejects(fetchJsonBounded(url), /non-public/);
+            await assert.rejects(fetchJsonBounded('http://169.254.169.254/latest/meta-data'), /non-public/);
+            await assert.rejects(fetchJsonBounded(url.replace('127.0.0.1', 'localhost')), /Failed to fetch/);
+            assert.strictEqual(hits, 0);
+            // Explicit opt-out for tests and development.
+            assert.deepStrictEqual(await fetchJsonBounded(url, { publicOnly: false }), { a: 1 });
+            assert.strictEqual(hits, 1);
         } finally {
             await new Promise((resolve) => server.close(resolve));
         }

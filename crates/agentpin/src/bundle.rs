@@ -5,7 +5,6 @@
 //! signature covers the `agentpin-bundle-v1` context over the canonical
 //! JSON of the bundle with `signature` cleared.
 
-use chrono::Utc;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
 use crate::crypto::{self, CTX_BUNDLE};
@@ -57,9 +56,10 @@ pub fn verify_trust_bundle(
 /// Reject a bundle whose `expires_at` is unparsable or in the past.
 pub fn check_bundle_expiry(bundle: &TrustBundle) -> Result<(), Error> {
     if let Some(ref exp) = bundle.expires_at {
-        let exp_dt = chrono::DateTime::parse_from_rfc3339(exp)
-            .map_err(|_| Error::Discovery("Trust bundle expires_at is not RFC 3339".to_string()))?;
-        if exp_dt.timestamp() < Utc::now().timestamp() {
+        let exp_dt = crate::clock::parse_rfc3339(exp).ok_or_else(|| {
+            Error::Discovery("Trust bundle expires_at is not RFC 3339".to_string())
+        })?;
+        if exp_dt < crate::clock::now_unix() {
             return Err(Error::Discovery("Trust bundle has expired".to_string()));
         }
     }

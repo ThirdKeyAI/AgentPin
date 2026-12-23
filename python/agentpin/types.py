@@ -255,3 +255,9 @@ class VerifierConfig:
     #: (action:resource, core actions or reverse-domain custom actions).
     #: admin:* is rejected regardless of this setting (spec §10.3).
     strict_capabilities: bool = True
+    #: When False (default), a signing key that is not pinned for an already
+    #: known domain is a KEY_PIN_MISMATCH even if the (unsigned) discovery
+    #: document also lists a pinned key. Set to True to accept such a key as
+    #: a rotation (spec §7.3 "rotation continuity"); anyone able to serve the
+    #: discovery document can then add a key to the pin set.
+    allow_unsigned_rotation: bool = False

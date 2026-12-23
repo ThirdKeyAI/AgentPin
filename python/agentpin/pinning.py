@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
+from . import strict_json
 from .domain import normalize_domain
 from .jwk import jwk_thumbprint
 from .types import AgentPinError, ErrorCode, TrustLevel
@@ -21,7 +22,8 @@ class PinningResult:
     FIRST_USE = "first_use"
     MATCHED = "matched"
     CHANGED = "changed"
-    # Not pinned, but published next to an already-pinned key: pinned as a rotation (spec §7.2).
+    # Not pinned, but published next to an already-pinned key: pinned as a
+    # rotation. Only returned with allow_unsigned_rotation=True (spec §7.3).
     ROTATED = "rotated"
 
 
@@ -42,15 +44,20 @@ class KeyPinStore:
         """
         return self.check_and_pin_set(domain, jwk, [jwk])
 
-    def check_and_pin_set(self, domain: str, jwk: dict, document_keys: List[dict]) -> str:
+    def check_and_pin_set(
+        self, domain: str, jwk: dict, document_keys: List[dict], allow_unsigned_rotation: bool = False
+    ) -> str:
         """Check ``jwk`` using the key set of a validated discovery document.
 
         - First use: every key in ``document_keys`` (plus ``jwk``) is pinned.
         - Known domain, ``jwk`` pinned: MATCHED.
-        - Known domain, ``jwk`` not pinned, but another key in ``document_keys``
-          is already pinned: ``jwk`` is pinned and ROTATED is returned
-          (rotation continuity, spec §7.2).
-        - Otherwise CHANGED; nothing is modified.
+        - Known domain, ``jwk`` not pinned: CHANGED; nothing is modified.
+
+        With ``allow_unsigned_rotation=True`` an unpinned ``jwk`` is instead
+        pinned and ROTATED returned when another key in ``document_keys`` is
+        already pinned (rotation continuity, spec §7.3). The discovery
+        document is unsigned, so this lets anyone able to serve it add a key
+        to the pin set; it is off by default.
         """
         domain = _pin_key(domain)
         key_hash = jwk_thumbprint(jwk)
@@ -69,6 +76,8 @@ class KeyPinStore:
                 pk["last_seen"] = now
                 return PinningResult.MATCHED
 
+        if not allow_unsigned_rotation:
+            return PinningResult.CHANGED
         pinned_hashes = {pk["public_key_hash"] for pk in pinned["pinned_keys"]}
         for k in document_keys or []:
             h = jwk_thumbprint(k)
@@ -110,7 +119,7 @@ class KeyPinStore:
     def from_json(cls, json_str: str) -> "KeyPinStore":
         """Deserialize the store from JSON."""
         store = cls()
-        domains: List[dict] = json.loads(json_str)
+        domains: List[dict] = strict_json.loads(json_str)
         for d in domains:
             key = _pin_key(d["domain"])
             existing = store.domains.get(key)
@@ -139,9 +148,11 @@ def check_pinning(store: KeyPinStore, domain: str, jwk: dict) -> str:
     return check_pinning_set(store, domain, jwk, [jwk])
 
 
-def check_pinning_set(store: KeyPinStore, domain: str, jwk: dict, document_keys: List[dict]) -> str:
+def check_pinning_set(
+    store: KeyPinStore, domain: str, jwk: dict, document_keys: List[dict], allow_unsigned_rotation: bool = False
+) -> str:
     """check_pinning over a validated document's key set; see KeyPinStore.check_and_pin_set."""
-    result = store.check_and_pin_set(domain, jwk, document_keys)
+    result = store.check_and_pin_set(domain, jwk, document_keys, allow_unsigned_rotation)
     if result == PinningResult.CHANGED:
         raise AgentPinError(
             ErrorCode.KEY_PIN_MISMATCH,

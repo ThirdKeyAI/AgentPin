@@ -1,4 +1,3 @@
-use chrono::Utc;
 use p256::ecdsa::SigningKey;
 use uuid::Uuid;
 
@@ -80,7 +79,7 @@ fn issue(
     ttl_secs: u64,
     cnf: Option<Confirmation>,
 ) -> Result<String, Error> {
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_unix();
 
     let header = JwtHeader {
         alg: "ES256".to_string(),

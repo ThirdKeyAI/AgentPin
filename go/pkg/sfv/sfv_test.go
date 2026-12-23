@@ -1,6 +1,11 @@
 package sfv
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestDictionaryRoundTrip(t *testing.T) {
 	for in, want := range map[string]string{
@@ -66,5 +71,58 @@ func TestItemAndList(t *testing.T) {
 	}
 	if _, err := SerializeDictionary(Dictionary{{Key: "Bad", Value: Member{Item: &Item{Bare: Int(1)}}}}); err == nil {
 		t.Fatal("invalid key serialized")
+	}
+}
+
+// Parsing must stay linear in the number of members and parameters: these
+// inputs took close to a minute when every insert searched the whole
+// collection.
+func TestManyMembersParseInLinearTime(t *testing.T) {
+	const n = 200_000
+	var dict, params strings.Builder
+	params.WriteString("a")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			dict.WriteString(", ")
+		}
+		fmt.Fprintf(&dict, "k%d=1", i)
+		fmt.Fprintf(&params, ";p%d=1", i)
+	}
+	start := time.Now()
+	d, err := ParseDictionary(dict.String())
+	if err != nil || len(d) != n {
+		t.Fatalf("dictionary: %d members, %v", len(d), err)
+	}
+	it, err := ParseItem(params.String())
+	if err != nil || len(it.Params) != n {
+		t.Fatalf("params: %d, %v", len(it.Params), err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("parsing took %v", elapsed)
+	}
+}
+
+// A repeated key keeps its first position and takes the last value, with
+// and without the index.
+func TestDuplicateKeysLastValueWins(t *testing.T) {
+	d, err := ParseDictionary("a=1, b=2, a=3")
+	if err != nil || len(d) != 2 || d[0].Key != "a" || d[0].Value.Item.Bare.Int != 3 {
+		t.Fatalf("%+v %v", d, err)
+	}
+	var b strings.Builder
+	b.WriteString("x;dup=1")
+	for i := 0; i < 2*paramIndexThreshold; i++ {
+		fmt.Fprintf(&b, ";p%d=%d", i, i)
+	}
+	b.WriteString(";dup=7;p3=99")
+	it, err := ParseItem(b.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(it.Params) != 2*paramIndexThreshold+1 || it.Params[0].Key != "dup" || it.Params[0].Value.Int != 7 {
+		t.Fatalf("dup: %+v", it.Params[0])
+	}
+	if v, _ := it.Params.Get("p3"); v.Int != 99 {
+		t.Fatalf("p3 = %d", v.Int)
 	}
 }

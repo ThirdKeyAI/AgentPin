@@ -23,7 +23,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
-use chrono::Utc;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 
@@ -57,7 +56,7 @@ pub fn create_challenge(verifier_credential: Option<&str>) -> Challenge {
     Challenge {
         type_: CHALLENGE_TYPE.to_string(),
         nonce,
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: crate::clock::now_rfc3339(),
         verifier_credential: verifier_credential.map(|s| s.to_string()),
     }
 }
@@ -167,9 +166,9 @@ pub fn verify_response_with_nonce_store(
     validate_nonce(&challenge.nonce)?;
 
     // An unparsable timestamp is treated as expired (fail closed).
-    let ts = chrono::DateTime::parse_from_rfc3339(&challenge.timestamp)
-        .map_err(|_| Error::Jwt("Challenge timestamp is not valid RFC 3339".to_string()))?;
-    let elapsed = Utc::now().timestamp() - ts.timestamp();
+    let ts = crate::clock::parse_rfc3339(&challenge.timestamp)
+        .ok_or_else(|| Error::Jwt("Challenge timestamp is not valid RFC 3339".to_string()))?;
+    let elapsed = crate::clock::now_unix() - ts;
     if elapsed > NONCE_EXPIRY_SECS {
         return Err(Error::Jwt(format!(
             "Challenge nonce expired ({} seconds old, max {})",
@@ -248,8 +247,7 @@ mod tests {
     fn test_expired_nonce_rejected() {
         let (sk, vk) = keys();
         let mut challenge = create_challenge(None);
-        let past = Utc::now() - chrono::Duration::seconds(120);
-        challenge.timestamp = past.to_rfc3339();
+        challenge.timestamp = crate::clock::rfc3339(crate::clock::now_unix() - 120);
         let response = create_response(&challenge, &sk, "test-key").unwrap();
         assert!(verify_response(&response, &challenge, &vk).is_err());
     }

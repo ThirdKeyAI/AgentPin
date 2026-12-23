@@ -6,6 +6,19 @@
 **Date:** 2026-10-09
 **License:** MIT
 
+> **Unreleased (security hardening after 0.4.0; no wire change):** TOFU
+> rotation continuity is now opt-in: a new key for a pinned domain is
+> `KEY_PIN_MISMATCH` by default (§7.3). AgentCard-derived documents inherit
+> the published key, revocation endpoint and agent status of the
+> authoritative discovery document, and AgentCard resolvers resolve
+> revocation data (§4.8.4, §4.8.5, §4.10.4 steps 6-7). `delegation_chain` is
+> capped at 3 entries and attester documents are fetched only after the
+> credential signature verifies (§5.6, §6.4). Member names are matched
+> exactly (§5.1). Single-label domains are rejected and every fetch SHOULD
+> refuse non-public addresses (§6.2, §14.6). Revocation documents with a
+> future `updated_at` or an unusable signing key are invalid (§8). Web Bot
+> Auth directory caches are bounded and rate-limit refetches (§18.5).
+>
 > **What's new in 0.4.0 (security hardening; NOT wire-compatible for
 > three signed objects):** Every non-JWT signature is now computed over a
 > domain-separated input (§14.7). Challenge responses (§9), delegation
@@ -16,7 +29,7 @@
 > `public_key_jwk`, and §4.10.4 step 5 is mandatory. `allowed_domains` is a
 > tri-state (§4.11). Delegation chains MUST be verified (§6.4, §17).
 > Attestations gain `kid` binding and optional `exp`. TOFU pins the whole
-> key set with rotation continuity (§7.3). Revocation documents fall back
+> key set (§7.3; rotation continuity is opt-in, see below). Revocation documents fall back
 > to the default URL, MAY be signed, and are checked for structure and
 > freshness (§8). New error code `MALFORMED_CREDENTIAL` (§6.7). Network
 > fetches have mandatory limits (§14.6).
@@ -345,7 +358,7 @@ The discovery document is a JSON object with the following top-level structure:
 | `schemapin_endpoint` | string | OPTIONAL | URL of the entity's SchemaPin discovery document, if any. Enables cross-protocol discovery. |
 | `a2a_endpoint` | string | OPTIONAL | (v0.3) URL of the entity's A2A AgentCard endpoint (typically `https://{domain}/.well-known/agent-card.json`). Enables cross-protocol discovery from AgentPin into A2A. See §4.9, §4.10. |
 | `web_bot_auth` | object | OPTIONAL | (v0.4) `{"signature_agents": ["https://…"]}`: the Web Bot Auth key directories this entity vouches for. See §18. |
-| `max_delegation_depth` | integer | REQUIRED | Maximum delegation depth this entity permits. MUST be between 0 and 3 inclusive. |
+| `max_delegation_depth` | integer | REQUIRED | Maximum delegation depth this entity permits. MUST be an integer between 0 and 3 inclusive; a document where it is missing, non-integer or out of range is `DISCOVERY_INVALID`. |
 | `updated_at` | string | REQUIRED | ISO 8601 datetime of the last update to this document. |
 
 ### 4.4 Public Key Format
@@ -559,7 +572,7 @@ A trust bundle is a JSON file containing a collection of discovery and revocatio
 - Bundles SHOULD be signed or distributed over authenticated channels.
 - Verifiers MUST validate documents from bundles identically to `.well-known`-fetched documents.
 - The `created_at` timestamp indicates bundle generation time; verifiers MAY use it to enforce freshness policies.
-- (0.4.0) A bundle MAY carry `expires_at` (ISO 8601); verifiers MUST reject an expired bundle.
+- (0.4.0) A bundle MAY carry `expires_at` (ISO 8601); verifiers MUST reject an expired bundle on every path that loads one, including command-line tools and convenience verification helpers.
 - (0.4.0) A bundle MAY be signed: it carries `kid` and `signature`, a standard-base64 DER ECDSA signature over a domain-separated input (§14.7) with context `agentpin-bundle-v1` whose single field is the sorted-key compact JSON of the bundle without `signature`. The verifier checks it against a bundle-operator key it already trusts.
 
 #### 4.8.3 DNS TXT Cross-Verification (v0.3)
@@ -598,16 +611,19 @@ Parsers MUST reject the record when:
 
 1. Parse the record per the rules above.
 2. Compute the RFC 7638 thumbprint of each key in the discovery document's `public_keys` and compare against the TXT `fp` (case-insensitive). When the TXT carries a `kid`, only the discovery key with the matching `kid` is eligible.
-3. Treat the discovery document as trustworthy on this channel only if *at least one* discovery key matches.
+3. Treat the record as mismatching unless *at least one* discovery key matches.
+4. Treat only the matching key(s) as DNS-anchored. A match does NOT extend to the other keys in the document: the discovery document is unsigned, so a party that controls only the web server can keep the legitimate key (so the record still matches) and append a key of its own. A verifier that relies on the DNS record to accept a credential MUST require that the credential was signed by a matching key: the document contains a key whose `kid` equals the credential's `kid`, and every key with that `kid` has the thumbprint in the TXT `fp`.
 
 The semantics MUST be:
 
-- **Absent record** — no effect; DNS TXT is purely additive. Verifiers MUST NOT fail verification merely because no `_agentpin` TXT record exists.
-- **Present and matching** — second-channel confirmation succeeded.
+- **Absent record** — the cross-check did not run. DNS TXT is purely additive, so verifiers MUST NOT fail verification merely because no `_agentpin` TXT record exists, but they MUST NOT report the domain or key as DNS-verified either: the document is then authenticated by HTTPS alone. A verifier whose policy requires the second channel MUST treat an absent record as a failure.
+- **Present and matching** — second-channel confirmation succeeded for the matching key(s) only (step 4).
 - **Present and mismatching** — **hard failure** (`DISCOVERY_INVALID`). A publisher who intentionally published a TXT record has signaled that DNS is part of their trust chain; divergence between DNS and `.well-known` indicates one channel is compromised, and the verifier cannot tell which is authentic.
 - **Present and malformed** — hard failure (`DISCOVERY_INVALID`).
 
-**Multi-key match.** AgentPin discovery documents MAY carry several keys for rotation (see §7.2). A published TXT record need only match *one* of them; verifiers MUST iterate the full `public_keys` list before declaring a mismatch.
+**Multi-key match.** AgentPin discovery documents MAY carry several keys for rotation (see §7.2). A published TXT record need only match *one* of them; verifiers MUST iterate the full `public_keys` list before declaring a mismatch. Keys the record does not match are not anchored by it (step 4); a publisher who wants a rotated key anchored publishes its fingerprint in DNS.
+
+**Record selection.** When several TXT records exist at `_agentpin.{domain}`, a verifier MUST run each through the parser above and use one that parses, rather than pre-filtering on a literal such as `v=agentpin1` (which would miss `V=agentpin1` or `v = agentpin1`, both of which the parser accepts, and silently turn a published record into an absent one). Values that are unrelated TXT data are skipped; a value that is recognizably an AgentPin record (`v=agentpin...` after removing whitespace and case) but does not parse is the malformed case.
 
 **Threat coverage.** DNS TXT defends against:
 
@@ -617,7 +633,7 @@ The semantics MUST be:
 
 It does NOT defend against attackers who control the DNS chain itself (registrar account, DNS provider, or a downstream resolver). Publishers concerned about DNS-level compromise SHOULD pair this mechanism with DNSSEC.
 
-**Interaction with the rest of verification.** DNS TXT cross-verification is independent of the 12-step credential verification flow (§6.1). Verifiers MAY perform DNS TXT verification opportunistically at discovery-document-retrieval time (§6.2), or skip it entirely. When performed, a TXT mismatch MUST short-circuit the rest of the flow with `DISCOVERY_INVALID`.
+**Interaction with the rest of verification.** DNS TXT cross-verification is independent of the 12-step credential verification flow (§6.1). Verifiers MAY perform DNS TXT verification opportunistically at discovery-document-retrieval time (§6.2), or skip it entirely. When performed, a TXT mismatch MUST short-circuit the rest of the flow with `DISCOVERY_INVALID`, and so MUST a credential whose signing key is not a matching key (step 4).
 
 #### 4.8.4 LocalAgentCardStore (v0.3)
 
@@ -630,6 +646,7 @@ In-memory store of pre-registered A2A AgentCards keyed by their AgentPin discove
 - The store MUST verify the AgentPin extension signature on each card at registration time (see §4.10).
 - The store MUST derive a `DiscoveryDocument` from the registered card so the rest of the AgentPin verification stack (TOFU pinning, capability validation) runs unchanged.
 - Re-registering an existing domain MUST replace the prior entry (supports key rotation on long-lived coordinators).
+- A store anchored on a discovery resolver (§4.10.4 step 5) MUST apply §4.10.4 steps 6-7 each time it resolves a domain, not only at registration, and MUST return the anchor resolver's revocation document for that domain. A store anchored on a thumbprint allowlist, or unanchored, has no authoritative document: it reports the card's agent as `active` and carries no revocation data, so deployments that need revocation MUST pair it with a resolver that supplies revocation documents (§4.8.7).
 
 #### 4.8.5 A2aAgentCardResolver (v0.3)
 
@@ -640,6 +657,7 @@ HTTPS resolver that fetches `https://{domain}/.well-known/agent-card.json`, veri
 - The resolver MUST follow HTTPS only; redirects MUST be rejected (same rule as the standard `.well-known` resolver in §6.2).
 - The resolver MUST verify the AgentPin extension before trusting any field on the card.
 - The resolver MUST reject a card whose `agentpin_endpoint` URL host does not equal the fetched domain — this defends against a card that legitimately exists at one domain being served from another.
+- The resolver MUST apply §4.10.4 steps 6-7 to the derived document and MUST resolve revocation data exactly as the standard `.well-known` resolver does (§8.1): the declared `revocation_endpoint` fails closed, the default endpoint treats `404` as "no revocations". An AgentCard carries no revocation data of its own; resolving a credential through a card MUST NOT skip revocation.
 
 #### 4.8.6 Internal CA / Trust Delegation (Future)
 
@@ -765,6 +783,11 @@ A verifier presented with an AgentCard `card` performs:
 Verification of the AgentCard signature alone proves only that the card has not been tampered with relative to the key inside its own extension. To chain the card back to a *trusted* AgentPin identity, the verifier MUST then:
 
 5. Verify that `card.agentpin.public_key_jwk` is also present in the entity's AgentPin discovery document at `card.agentpin.agentpin_endpoint`, by JWK thumbprint (§4.4). The endpoint MUST be an `https://` URL on the domain being resolved (no port, userinfo, query or fragment), fetched under the limits of §14.6. This step is what binds an A2A AgentCard to the rest of the AgentPin trust chain.
+
+When the discovery document of step 5 is available, the document derived from the card (§4.8.4, §4.8.5) MUST inherit the entity's authoritative state, so that a credential verified through a card is subject to the same key expiry, revocation and agent status as one verified through the discovery document:
+
+6. The key matched in step 5 MUST be usable (§6.4 step 3: not expired, `use` is `sig`, `key_ops` permits `verify`); otherwise the card is rejected with `DISCOVERY_INVALID`. The derived document lists that published key (with its `kid` and `exp`), not the copy embedded in the card.
+7. The derived document carries the discovery document's `revocation_endpoint`, and the derived agent takes the `status` the discovery document declares for the same `agent_id` (`urn:agentpin:{domain}:{slug(name)}`); only an agent the discovery document does not declare is reported as `active` on the strength of the signed card.
 
 Step 5 is the default in every SDK resolver. Implementations MAY skip it only when the card was supplied through a channel that already establishes its provenance, and MUST document the substitute check. The reference SDKs provide exactly these opt-outs:
 
@@ -893,6 +916,14 @@ integer, `capabilities` an array of strings, and `agentpin_version` MUST equal
 `"0.1"`. A credential that fails these checks MUST be rejected with
 `MALFORMED_CREDENTIAL`.
 
+Header and payload member names are case-sensitive and MUST be matched
+exactly: a member that differs from a defined name only by case (`ISS`,
+`Exp`) MUST NOT be read as that claim. Implementations whose JSON decoder
+matches names case-insensitively or keeps one of several duplicate members
+MUST decode from the exact member names and reject case variants and
+duplicates. Each JWT segment is unpadded base64url; implementations SHOULD
+reject padding, embedded whitespace and non-canonical trailing bits.
+
 ### 5.2 JWT Header
 
 ```json
@@ -934,7 +965,7 @@ integer, `capabilities` an array of strings, and `agentpin_version` MUST equal
 |-------|------|----------|-------------|
 | `iss` | string | REQUIRED | Issuer domain. MUST match the `entity` in the discovery document. |
 | `sub` | string | REQUIRED | Agent URN. MUST match an `agent_id` in the issuer's discovery document. |
-| `aud` | string | RECOMMENDED | Intended audience. Domain of the verifier, or `"*"` for bearer credentials. |
+| `aud` | string | RECOMMENDED | Intended audience. Domain of the verifier, or `"*"` for bearer credentials. A present `aud`, including the empty string, that is neither `"*"` nor the verifier's audience is `AUDIENCE_MISMATCH`; only an absent claim skips the check. |
 | `iat` | integer | REQUIRED | Issued-at time as Unix timestamp. |
 | `exp` | integer | REQUIRED | Expiration time as Unix timestamp. MUST be ≤ `iat + credential_ttl_max`. |
 | `nbf` | integer | OPTIONAL | Not-before time as Unix timestamp. Credential is invalid before this time. |
@@ -1011,6 +1042,8 @@ The delegation chain provides cryptographic linkage from the credential back thr
   ]
 }
 ```
+
+A `delegation_chain` MUST NOT contain more than 3 entries (the largest possible `max_delegation_depth`, §4.3). Verifiers MUST reject a longer chain with `MALFORMED_CREDENTIAL` when parsing the credential, before any attester document is fetched.
 
 Each entry in the delegation chain contains:
 
@@ -1148,6 +1181,7 @@ Verification is a multi-step process. Each step MUST succeed for the credential 
 │        or more restrictive than discovery defaults   │
 │                                                     │
 │ 10. Validate delegation chain (if present)          │
+│     ├─ At most 3 entries (checked at step 1)        │
 │     ├─ For each entry in chain:                     │
 │     │  ├─ Fetch that domain's discovery document    │
 │     │  ├─ Resolve kid → public key                  │
@@ -1156,14 +1190,14 @@ Verification is a multi-step process. Each step MUST succeed for the credential 
 │     └─ Verify chain depth ≤ min(max_delegation_     │
 │        depth) across all entities                   │
 │                                                     │
-│ 11. Apply TOFU key pinning                          │
-│     ├─ If domain not previously seen: pin key       │
+│ 11. Apply TOFU key pinning (§7.3)                   │
+│     ├─ If domain not previously seen: pin keys      │
 │     ├─ If domain seen and key matches: proceed      │
-│     └─ If domain seen and key changed: WARN/REJECT  │
+│     └─ If domain seen and key not pinned: REJECT    │
 │                                                     │
 │ 12. (Optional) Check audience                       │
-│     └─ If `aud` present, verify it matches          │
-│        verifier's domain                            │
+│     └─ If `aud` present (even ""), verify it is     │
+│        "*" or equals the verifier's domain          │
 │                                                     │
 │ Result: VALID or REJECTED with reason code          │
 └─────────────────────────────────────────────────────┘
@@ -1179,6 +1213,9 @@ When fetching a discovery document, the verifier:
 4. MUST verify the `entity` field matches the requested domain.
 5. SHOULD cache the document according to `Cache-Control` headers.
 6. MUST re-fetch if encountering an unknown `kid`.
+7. MUST validate the document's structure (types of every field it reads) before use. A malformed discovery document, revocation document or AgentCard MUST produce a `DISCOVERY_INVALID` result, never an unhandled error.
+8. MUST reject a domain that is not a multi-label DNS name. Single-label names (`localhost`, `intranet`) resolve through the verifier's own network and cannot anchor an identity; implementations MAY offer an explicit option that allows them for tests and development.
+9. SHOULD refuse to connect to hosts that are or resolve to loopback, private, link-local or other non-public addresses (§14.6). The reference SDKs do so by default for discovery, revocation and AgentCard fetches.
 
 ### 6.3 Signature Verification
 
@@ -1197,6 +1234,11 @@ For each entry in the `delegation_chain` array, ordered from outermost (Maker) t
 4. Reconstruct the attestation signing input of §5.6 and verify the `attestation` signature with the resolved key. Reject an attestation whose `exp` has passed.
 5. Verify the `capabilities_hash` matches the SHA-256 of the sorted, JSON-serialized capabilities in the credential, and that each link only narrows the scope of the previous one.
 6. Verify the chain depth does not exceed any entity's `max_delegation_depth`.
+
+Attester discovery documents MUST NOT be fetched until the credential's own
+signature has verified under the issuer's key (§6.1 step 5): the chain is
+attacker-chosen data until then, and fetching for it would let anyone who
+can submit a credential direct the verifier's outbound requests.
 
 Delegation verification is mandatory. A verifier that receives a credential
 with a `delegation_chain` but cannot verify it (for example, no resolver is
@@ -1222,6 +1264,8 @@ Verifiers SHOULD enforce constraints declared in the credential:
 3. **Data classification:** Reject access to resources above the declared classification level.
 4. **IP allowlist:** Reject requests originating from IPs outside the allowlist.
 5. **Time restrictions:** Reject requests outside valid hours.
+
+When comparing credential constraints with the discovery defaults (§6.1 step 9), a constraint of the wrong JSON type or with an unknown `data_classification_max` value MUST fail with `CONSTRAINT_VIOLATION`; it MUST NOT be ranked as "more restrictive".
 
 Constraint enforcement is RECOMMENDED but ultimately at the verifier's discretion. A verifier MAY apply stricter constraints than those in the credential.
 
@@ -1281,7 +1325,7 @@ On failure:
 | `AUDIENCE_MISMATCH` | `aud` does not match verifier's domain. |
 | `ALGORITHM_REJECTED` | JWT `alg` is not `ES256`. |
 | `KEY_PIN_MISMATCH` | Key for domain changed since TOFU pin. |
-| `MALFORMED_CREDENTIAL` | Credential claims fail structural validation (§5.1): missing or mistyped `iat`/`exp`/`iss`/`sub`/`jti`, `exp <= iat`, non-array `capabilities`, unsupported `agentpin_version`. |
+| `MALFORMED_CREDENTIAL` | Credential claims fail structural validation (§5.1): missing or mistyped `iat`/`exp`/`iss`/`sub`/`jti`, `exp <= iat`, non-array `capabilities`, unsupported `agentpin_version`, non-finite numbers, or more than 3 `delegation_chain` entries (§5.6). |
 
 `valid: true` means every security feature present in the credential was
 verified. `key_pinning.status` is one of `first_use`, `pinned` or `rotated`
@@ -1326,8 +1370,10 @@ Pins are keyed by the normalized domain (lowercase, trailing dot removed, IDNA A
 
 1. **First encounter:** When a verifier first sees a credential from a domain, it validates the discovery document and pins **every** public key it lists.
 2. **Subsequent encounters:** The verifier checks that the key used to sign the credential matches a pinned key for that domain.
-3. **Rotation continuity:** If the signing key is not pinned but the validated discovery document also lists at least one key that *is* pinned, the verifier pins the new key and accepts the credential, reporting `key_pinning.status: "rotated"` and a warning. This is the §7.2 overlap period.
-4. **Key change detected:** If the signing key is not pinned and no other key in the document is pinned, the verifier MUST reject the credential with `KEY_PIN_MISMATCH` (automated contexts) or prompt the user (interactive contexts), and MUST NOT modify the pin set.
+3. **Key change detected (default):** If the signing key is not pinned, the verifier MUST reject the credential with `KEY_PIN_MISMATCH` (automated contexts) or prompt the user (interactive contexts), and MUST NOT modify the pin set. This applies even when the discovery document also lists a key that *is* pinned: the discovery document is not signed by the pinned key, so a key list that contains the pinned public key next to a new one is not evidence that the holder of the pinned key authorized the new one. Anyone able to serve the document (a compromised web host or CDN, a hijacked DNS record, a mis-issued certificate) can produce such a list.
+4. **Unsigned rotation continuity (opt-in):** A verifier MAY be explicitly configured (`allow_unsigned_rotation` in the reference SDKs and CLIs, default off) to accept the §7.2 overlap period as continuity: if the signing key is not pinned but the validated discovery document also lists at least one key that is pinned, the verifier pins the new key and accepts the credential, reporting `key_pinning.status: "rotated"` and a warning. Enabling it reduces TOFU pinning to the security of the discovery channel for every later key change, which is the attack pinning exists to stop; it SHOULD only be enabled where rotations cannot be coordinated out of band and the operator accepts that risk.
+
+With the default, a verifier learns a rotated key through an operator action: adding the new key to the pin set out of band (the SDKs' `add_key`), distributing it in a trust bundle (§4.8.2), or resetting the pin for the domain. A rotation statement signed by an already-pinned key, which would let verifiers follow rotations automatically without trusting the discovery channel, is future work (§19).
 
 ### 7.4 Key Pinning Storage
 
@@ -1366,7 +1412,7 @@ The `public_key_hash` is the SHA-256 hash of the canonical JSON serialization of
 
 The revocation document MUST be served at the URL specified in the discovery document's `revocation_endpoint` field. That URL MUST be `https://` on the entity's own domain (no port, userinfo, query or fragment); a discovery document whose `revocation_endpoint` violates this is `DISCOVERY_INVALID`. If the field is absent, verifiers MUST fetch `https://{domain}/.well-known/agent-identity-revocations.json`; a `404` there means "no revocations", any other failure is a fetch failure (fail closed).
 
-**Signed revocation documents (optional).** An entity MAY sign its revocation document. It adds `kid` (a key in its discovery document) and `signature`: a standard-base64 DER ECDSA signature over a domain-separated input (§14.7) with context `agentpin-revocation-v1` whose single field is the sorted-key compact JSON of the document without `signature`. When `signature` is present verifiers MUST verify it; verifiers MAY be configured to require it.
+**Signed revocation documents (optional).** An entity MAY sign its revocation document. It adds `kid` (a key in its discovery document) and `signature`: a standard-base64 DER ECDSA signature over a domain-separated input (§14.7) with context `agentpin-revocation-v1` whose single field is the sorted-key compact JSON of the document without `signature`. When `signature` is present verifiers MUST verify it, and the key named by `kid` MUST be usable (§6.4 step 3: not expired, `use` is `sig`, `key_ops` permits `verify`); verifiers MAY be configured to require it.
 
 ### 8.2 Revocation Document Schema
 
@@ -1414,7 +1460,7 @@ The revocation document MUST be served at the URL specified in the discovery doc
 
 Verifiers MUST check revocation status as part of credential verification:
 
-1. Fetch the revocation document and validate it: `entity` MUST match the discovery entity (normalized), every `revoked_credentials` entry MUST carry `jti`, every `revoked_agents` entry `agent_id`, and every `revoked_keys` entry `kid`; otherwise reject with `DISCOVERY_INVALID` (a document using the wrong field names MUST NOT be silently ignored). Verifiers MAY enforce a maximum age on `updated_at`; an `updated_at` in the future (beyond clock skew) is invalid.
+1. Fetch the revocation document and validate it: `entity` MUST match the discovery entity (normalized), every `revoked_credentials` entry MUST carry `jti`, every `revoked_agents` entry `agent_id`, and every `revoked_keys` entry `kid`; otherwise reject with `DISCOVERY_INVALID` (a document using the wrong field names MUST NOT be silently ignored). Verifiers MAY enforce a maximum age on `updated_at`; an `updated_at` that does not parse or is in the future (beyond clock skew; reference SDKs: 60 seconds) is invalid and the document MUST be rejected with `DISCOVERY_INVALID`. A revocation document that is present but empty (`{}`) is malformed, not "no revocations".
 2. Check if the credential's `jti` appears in `revoked_credentials`.
 3. Check if the credential's `sub` (agent URN) appears in `revoked_agents`.
 4. Check if the credential's `kid` appears in `revoked_keys`.
@@ -1726,6 +1772,8 @@ Symbiont's zero-trust runtime integrates AgentPin at the agent communication bou
 
 AgentPin credentials must be transmitted between agents. This section defines bindings for common transport protocols.
 
+Receivers handle this input before any signature has been checked. A receiver SHOULD reject a credential longer than 8192 bytes (and bound the enclosing message before parsing it) and MUST treat input of the wrong shape (a non-object MCP `_meta`, a WebSocket message that is not a JSON object) as a malformed credential rather than an internal error. The reference SDK helpers enforce the 8192-byte limit.
+
 ### 13.1 HTTP Header Binding
 
 For HTTP-based interactions, the credential is transmitted in the `Authorization` header:
@@ -1853,7 +1901,8 @@ Attackers could target the verification flow:
 1. **Discovery document unavailability:** Verifiers SHOULD cache discovery documents and use the cached version if the endpoint is temporarily unavailable, with a time limit.
 2. **Revocation endpoint unavailability:** Verifiers SHOULD fail closed (reject credentials) if the revocation endpoint is unreachable, not fail open.
 3. **Expensive verification:** Delegation chain verification requires multiple HTTP fetches. Implementations SHOULD parallelize chain verification.
-4. **Fetch limits:** Every network fetch (discovery, revocation, AgentCard, chain documents) MUST use HTTPS, MUST NOT follow redirects, MUST time out (reference SDKs: 10 seconds), MUST cap the response body (reference SDKs: 1 MiB, enforced on `Content-Length` and while streaming), MUST require a JSON `Content-Type`, and SHOULD return generic error messages that do not echo response bodies.
+4. **Fetch limits:** Every network fetch (discovery, revocation, AgentCard, chain documents) MUST use HTTPS, MUST NOT follow redirects, MUST time out (reference SDKs: 10 seconds), MUST cap the response body (reference SDKs: 1 MiB, enforced on `Content-Length` and while streaming), MUST require a JSON `Content-Type`, and SHOULD return generic error messages that do not echo response bodies. The timeout SHOULD bound the whole fetch (connect, headers and body), not each socket operation.
+5. **Server-side request forgery:** The domains a verifier fetches come from an unverified credential (`iss`, delegation `domain`) or document. Verifiers SHOULD refuse hosts that are or resolve to loopback, private, link-local, carrier-grade NAT or otherwise non-public addresses for every such fetch, checking the address actually connected to, and MUST NOT fetch attester documents before the credential signature verifies (§6.4).
 
 ### 14.7 Signature Domain Separation
 
@@ -1942,7 +1991,7 @@ This specification would register the following if submitted as an RFC:
 ### Verifiers MAY:
 - Implement alternative discovery mechanisms (§4.8) including local file discovery, pre-shared trust bundles, the `LocalAgentCardStore` (§4.8.4), the `A2aAgentCardResolver` (§4.8.5), and resolver chains (§4.8.7).
 - When using alternative mechanisms, all verification steps except document retrieval MUST remain identical to the standard flow (§6).
-- (v0.3) Perform DNS TXT cross-verification at `_agentpin.{domain}` (§4.8.3) as a second-channel trust signal. When implemented, the verifier MUST treat a mismatching record as a hard `DISCOVERY_INVALID` failure and an absent record as a no-op.
+- (v0.3) Perform DNS TXT cross-verification at `_agentpin.{domain}` (§4.8.3) as a second-channel trust signal. When implemented, the verifier MUST treat a mismatching record as a hard `DISCOVERY_INVALID` failure and an absent record as "check not performed" (neither a failure nor a confirmation), and MUST apply the signing-key requirement of §4.8.3 step 4.
 - (v0.3) Accept A2A AgentCards (§4.10) as discovery input, provided they have been verified per §4.10.4 (extension-signature verification AND key thumbprint matched against the AgentPin discovery document, unless an out-of-band provenance check is documented).
 
 - (v0.4) Accept Web Bot Auth signed requests and bind them to AgentPin credentials (§18). When implemented, all of §18.4 MUST be applied.
@@ -2047,8 +2096,9 @@ lacks the key, is *unverified*, not invalid (WBA Appendix C.1). Failing step
 and the request MUST NOT be attributed to the AgentPin agent.
 
 Verifiers that require replay protection SHOULD record each verified
-signature's `(keyid, nonce)` pair until the signature expires and reject
-repeats, and SHOULD treat a signature without a `nonce` as invalid. A
+signature's `(keyid, nonce)` pair until the signature can no longer pass
+the expiry check (its `expires` plus the verifier's clock skew) plus a
+small margin (reference SDKs: 2 seconds) and reject repeats, and SHOULD treat a signature without a `nonce` as invalid. A
 nonce is recorded only after the signature verifies, so that forged
 requests cannot exhaust the store. The reference SDKs offer this as an
 option on request verification.
@@ -2063,6 +2113,15 @@ are or resolve to loopback, private, link-local or other non-public
 addresses. They SHOULD bound response size, key count and fetch time. A
 failed fetch MUST NOT evict a cached directory; a directory that resolves
 without a key does replace the cached copy (WBA §6.10).
+
+Because both the URL and the `keyid` are client-chosen, a directory cache
+MUST be bounded (reference SDKs: 256 directories, evicting the entry
+closest to expiry) and a verifier SHOULD NOT refetch a directory it holds a
+fresh copy of more often than a minimum interval (reference SDKs: 30
+seconds) merely because a request names a `keyid` the copy lacks. A key
+newly added to a directory is therefore accepted after at most that
+interval. Implementations whose fetch options are plain structures SHOULD
+make the zero value the secure configuration.
 
 ---
 
@@ -2089,6 +2148,8 @@ without a key does replace the cached copy (WBA §6.10).
 10. **Symbiont-native identity provisioning.** Runtime-managed agent identity where Symbiont provisions and rotates agent credentials automatically, integrating discovery document management into the orchestration lifecycle.
 
 11. **Mutual-auth as A2A handshake (v0.4 target).** Adapt the §9 challenge-response mutual authentication as a normative A2A handshake message, so two A2A endpoints can perform AgentPin mutual auth as part of their session setup.
+
+12. **Signed key rotation statements.** A statement, signed by a key the verifier has already pinned, that authorizes a successor key, so verifiers can follow key rotations without trusting the unsigned discovery document. Until it is specified, a new key for a pinned domain is a pin mismatch unless the verifier opts in to unsigned rotation continuity (§7.3).
 
 ---
 

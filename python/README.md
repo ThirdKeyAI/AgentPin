@@ -149,10 +149,17 @@ from agentpin import KeyPinStore, PinningResult
 
 store = KeyPinStore()
 result = store.check_and_pin(domain, jwk)  # PinningResult.FIRST_USE | MATCHED | CHANGED
-store.add_key(domain, jwk)                  # allow key rotation
+store.add_key(domain, jwk)                  # pin a rotated key you verified out of band
 json_str = store.to_json()                  # persist
 restored = KeyPinStore.from_json(json_str)  # restore
 ```
+
+A signing key that is not pinned for an already-known domain is a
+`KEY_PIN_MISMATCH`, even when the discovery document also lists a pinned key:
+the document is unsigned, so that proves nothing about who added the new key.
+Pin rotated keys with `add_key`, or set
+`VerifierConfig(allow_unsigned_rotation=True)` to accept them automatically
+(anyone able to serve the discovery document can then add a key).
 
 ### Trust Bundles (v0.2.0)
 
@@ -170,7 +177,8 @@ bundle = create_trust_bundle()
 bundle["documents"].append(discovery)
 bundle["revocations"].append(revocation)
 
-# Verify without any HTTP calls
+# Verify without any HTTP calls. An expired bundle (`expires_at`) is rejected;
+# pass bundle_public_key_pem=... to also require the operator's signature.
 result = verify_credential_with_bundle(
     credential, bundle, pin_store=KeyPinStore(), audience="verifier.com"
 )
@@ -188,8 +196,18 @@ from agentpin import VerifierConfig
 config = VerifierConfig(
     clock_skew_secs=60,   # allow 60s time skew
     max_ttl_secs=86400,   # max 24h credential lifetime
+    allow_unsigned_rotation=False,  # default: unpinned keys are a pin mismatch
 )
 ```
+
+`verify_credential` and friends prove the credential only. A key-bound
+credential (`cnf.jkt`) needs `agentpin.wba.verify_bound_request` to prove
+the presenter holds the bound key.
+
+Discovery, revocation and AgentCard fetches refuse hosts that are or resolve
+to non-public addresses (`public_only=True`), and single-label issuer names
+such as `localhost` are rejected (`normalize_domain(name,
+allow_single_label=True)` is the development opt-in).
 
 ### A2A AgentCards (v0.3.0)
 
@@ -224,20 +242,34 @@ resolver = A2aAgentCardResolver()
 fetched = resolver.resolve_discovery("example.com")
 ```
 
+When the card is bound to the domain's discovery document (the
+`A2aAgentCardResolver` default, or `LocalAgentCardStore(resolver=...)`), the
+derived document carries the published key (with its expiry), the domain's
+`revocation_endpoint` and the declared agent status, and `resolve_revocation`
+returns the domain's revocation document. Thumbprint-anchored and unanchored
+stores have no such source: pair them with a resolver that supplies
+revocation data.
+
 See [docs/a2a-agentcards.md](https://github.com/ThirdKeyAI/AgentPin/blob/main/docs/a2a-agentcards.md) for the full guide.
 
 ### DNS TXT cross-verification (v0.3.0)
 
 ```python
-from agentpin import parse_txt_record, verify_dns_match, fetch_dns_txt
+from agentpin import parse_txt_record, verify_dns_match, verify_dns_signing_key, fetch_dns_txt
 
 # Parse a TXT value retrieved out-of-band
 record = parse_txt_record("v=agentpin1; kid=example-2026-05; fp=sha256:abcd...")
-verify_dns_match(discovery_doc, record)             # raises DISCOVERY_INVALID on mismatch
+verify_dns_match(discovery_doc, record)             # returns matching kids; raises DISCOVERY_INVALID on mismatch
+# A match anchors only the matching key. Before trusting a credential on
+# the strength of the record, require that its signing key is that key:
+verify_dns_signing_key(discovery_doc, record, credential_kid)
 
 # Or look it up live (requires the optional dnspython package)
 fetched = fetch_dns_txt("example.com")              # None when no record exists
 ```
+
+``None`` from `fetch_dns_txt` means the cross-check did not run, not that it
+passed.
 
 ### AllowedDomains (v0.3.0)
 

@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-serde_json = "1"
+serde_json = "1.0.157"
 agentpin = { path = "../crates/agentpin" }
 
 # Not a member of the main workspace; build with `cargo +nightly fuzz`.

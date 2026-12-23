@@ -155,6 +155,8 @@ agentpin verify --credential <jwt>
 | `--pin-store` | No | Path to TOFU pin store file (created if missing) |
 | `--audience` | No | Expected audience domain |
 | `--bundle` | No | Path to trust bundle file |
+| `--trust-bundle-key` | No | PEM public key the trust bundle must be signed with (Rust CLI). An expired bundle is always rejected. |
+| `--allow-unsigned-rotation` | No | Accept a new signing key for an already-pinned domain when its discovery document also lists a pinned key. Off by default: the discovery document is unsigned, so this trusts whoever serves it. |
 
 **Output (JSON):**
 

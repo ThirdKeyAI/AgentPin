@@ -1,4 +1,3 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::credential::validate_credential_against_discovery;
@@ -7,7 +6,7 @@ use crate::domain::normalize_domain;
 use crate::error::{Error, ErrorCode};
 use crate::jwk::jwk_to_verifying_key;
 use crate::jwt;
-use crate::pinning::{check_pinning_set, KeyPinStore, PinningResult};
+use crate::pinning::{check_pinning_set_with, KeyPinStore, PinningResult};
 use crate::resolver::DiscoveryResolver;
 use crate::revocation::check_revocation;
 use crate::types::capability::{validate_capability, Capability};
@@ -41,6 +40,14 @@ pub struct VerifierConfig {
     /// accept unverified chains, which are then reported with
     /// `delegation_verified: false` and a warning (AP-2, design issue 10).
     pub require_delegation_verification: bool,
+    /// When true, a signing key that is not pinned for a known domain is
+    /// pinned and accepted (`key_pinning.status: "rotated"`) if the
+    /// discovery document also lists an already-pinned key (spec §7.3
+    /// rotation continuity). Default false: a new key is KEY_PIN_MISMATCH.
+    /// The discovery document is not signed, so enabling this lets anyone
+    /// who can serve the document (web host, CDN, DNS) add a key to the pin
+    /// set by listing the pinned public key next to their own.
+    pub allow_unsigned_rotation: bool,
 }
 
 impl Default for VerifierConfig {
@@ -52,6 +59,7 @@ impl Default for VerifierConfig {
             require_signed_revocation: false,
             revocation_max_age_secs: None,
             require_delegation_verification: true,
+            allow_unsigned_rotation: false,
         }
     }
 }
@@ -306,12 +314,11 @@ fn verify_delegation_chain(
 /// `key_ops` exclude `verify` (spec §4.4; AP-20, AP-21).
 pub fn check_key_usable(jwk: &crate::jwk::Jwk, now: i64, skew: i64) -> Result<(), Error> {
     if let Some(ref exp_str) = jwk.exp {
-        let exp_dt =
-            chrono::DateTime::parse_from_rfc3339(exp_str).map_err(|_| Error::Verification {
-                code: ErrorCode::KeyExpired,
-                message: format!("Key '{}' has an unparsable exp '{}'", jwk.kid, exp_str),
-            })?;
-        if exp_dt.timestamp() < now - skew {
+        let exp_dt = crate::clock::parse_rfc3339(exp_str).ok_or_else(|| Error::Verification {
+            code: ErrorCode::KeyExpired,
+            message: format!("Key '{}' has an unparsable exp '{}'", jwk.kid, exp_str),
+        })?;
+        if exp_dt < now - skew {
             return Err(Error::Verification {
                 code: ErrorCode::KeyExpired,
                 message: format!("Key '{}' has expired", jwk.kid),
@@ -367,7 +374,7 @@ fn verify_credential_core(
     };
 
     // Step 2: Check temporal validity
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_unix();
     let skew = config.clock_skew_secs;
 
     if payload.iat > now + skew {
@@ -623,19 +630,25 @@ fn verify_credential_core(
     }
 
     // Step 11: TOFU key pinning. The whole validated key set is pinned on
-    // first use and a rotated key is accepted when the document still carries
-    // an already-pinned key (spec §7.2/§7.3).
-    match check_pinning_set(pin_store, &issuer, jwk, &discovery.public_keys) {
+    // first use. A new key on a known domain is a mismatch unless the
+    // verifier opted in to rotation continuity (spec §7.3).
+    match check_pinning_set_with(
+        pin_store,
+        &issuer,
+        jwk,
+        &discovery.public_keys,
+        config.allow_unsigned_rotation,
+    ) {
         Ok(PinningResult::FirstUse) => {
             result.key_pinning = Some(KeyPinningStatus {
                 status: "first_use".to_string(),
-                first_seen: Some(Utc::now().to_rfc3339()),
+                first_seen: Some(crate::clock::now_rfc3339()),
             });
         }
         Ok(PinningResult::Rotated) => {
             result.key_pinning = Some(KeyPinningStatus {
                 status: "rotated".to_string(),
-                first_seen: Some(Utc::now().to_rfc3339()),
+                first_seen: Some(crate::clock::now_rfc3339()),
             });
             result.warnings.push(format!(
                 "Key '{}' for '{}' was pinned by rotation continuity",
@@ -761,7 +774,7 @@ pub async fn verify_credential_with_async_resolver(
     audience: Option<&str>,
     config: &VerifierConfig,
 ) -> VerificationResult {
-    let (_header, payload, _sig) = match jwt::decode_jwt_unverified(credential_jwt) {
+    let (header, payload, _sig) = match jwt::decode_jwt_unverified(credential_jwt) {
         Ok(parts) => parts,
         Err(e) => return parse_failure(e),
     };
@@ -797,9 +810,15 @@ pub async fn verify_credential_with_async_resolver(
     };
 
     // Pre-resolve the discovery documents of every delegation attester so
-    // the chain can be verified by the sync core (AP-2).
+    // the chain can be verified by the sync core (AP-2). Nothing is fetched
+    // for a credential whose signature does not verify under the issuer's
+    // key: an unauthenticated chain must not drive outbound requests. The
+    // core repeats the check and reports the failure.
+    let signature_ok = find_key_by_kid(&discovery, &header.kid)
+        .and_then(|jwk| jwk_to_verifying_key(jwk).ok())
+        .is_some_and(|vk| jwt::verify_jwt(credential_jwt, &vk).is_ok());
     let mut chain_docs = std::collections::HashMap::new();
-    if let Some(ref chain) = payload.delegation_chain {
+    if let Some(chain) = payload.delegation_chain.as_ref().filter(|_| signature_ok) {
         for att in chain {
             let domain = match normalize_domain(&att.domain) {
                 Ok(d) => d,
@@ -846,6 +865,10 @@ pub async fn verify_credential_with_async_resolver(
 ///
 /// This delegates to [`verify_credential_with_async_resolver`] using
 /// [`WellKnownResolver`](crate::resolver::WellKnownResolver).
+///
+/// A key-bound credential (one carrying `cnf.jkt`) is only proven to belong
+/// to the caller by [`crate::wba::verify_bound_request`]; this function
+/// checks the credential itself and does not verify possession of that key.
 #[cfg(feature = "fetch")]
 pub async fn verify_credential(
     credential_jwt: &str,
@@ -1181,8 +1204,62 @@ mod tests {
     }
 
     #[test]
+    fn test_unsigned_rotation_is_rejected_by_default() {
+        let mut f = setup();
+        let result1 = verify_credential_offline(
+            &f.jwt,
+            &f.discovery,
+            Some(&f.revocation),
+            &mut f.pin_store,
+            Some("verifier.com"),
+            &f.config,
+        );
+        assert!(result1.valid);
+
+        // The document now lists a second key next to the pinned one. That
+        // alone must not get it pinned.
+        let kp2 = crypto::generate_key_pair().unwrap();
+        let vk2 = crypto::load_verifying_key(&kp2.public_key_pem).unwrap();
+        f.discovery
+            .public_keys
+            .push(verifying_key_to_jwk(&vk2, "test-2026-02"));
+        let sk2 = crypto::load_signing_key(&kp2.private_key_pem).unwrap();
+        let jwt2 = issue_credential(
+            &sk2,
+            "test-2026-02",
+            "example.com",
+            "urn:agentpin:example.com:agent",
+            Some("verifier.com"),
+            vec![Capability::from("read:data")],
+            None,
+            None,
+            3600,
+        )
+        .unwrap();
+        let result2 = verify_credential_offline(
+            &jwt2,
+            &f.discovery,
+            Some(&f.revocation),
+            &mut f.pin_store,
+            Some("verifier.com"),
+            &f.config,
+        );
+        assert!(!result2.valid);
+        assert_eq!(result2.error_code, Some(ErrorCode::KeyPinMismatch));
+        assert_eq!(
+            f.pin_store
+                .get_domain("example.com")
+                .unwrap()
+                .pinned_keys
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn test_key_rotation_with_continuity_is_accepted_and_pinned() {
         let mut f = setup();
+        f.config.allow_unsigned_rotation = true;
         let result1 = verify_credential_offline(
             &f.jwt,
             &f.discovery,
@@ -1511,7 +1588,7 @@ mod tests {
             ..Default::default()
         };
         let mut stale = f.revocation.clone();
-        stale.updated_at = (Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
+        stale.updated_at = crate::clock::rfc3339(crate::clock::now_unix() - 3600);
         let r = run(&f, &stale, &aged);
         assert_eq!(r.error_code, Some(ErrorCode::DiscoveryInvalid));
         let fresh = f.revocation.clone();
@@ -1541,7 +1618,7 @@ mod tests {
     fn test_malformed_claims_rejected() {
         let f = setup();
         let sk = crypto::load_signing_key(&f.private_key_pem).unwrap();
-        let now = Utc::now().timestamp();
+        let now = crate::clock::now_unix();
         let base = r#""iss":"example.com","sub":"urn:agentpin:example.com:agent","jti":"j","agentpin_version":"0.1","capabilities":["read:data"]"#;
         let cases = [
             format!("{{{},\"iat\":{}}}", base, now),
@@ -2158,5 +2235,115 @@ mod tests {
             &VerifierConfig::default(),
         );
         assert!(result.valid, "Wildcard audience should be accepted");
+    }
+
+    /// Async resolver over fixed documents that records every domain it is
+    /// asked to resolve.
+    #[cfg(feature = "fetch")]
+    struct RecordingResolver {
+        docs: Vec<DiscoveryDocument>,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "fetch")]
+    #[async_trait::async_trait]
+    impl crate::resolver::AsyncDiscoveryResolver for RecordingResolver {
+        async fn resolve_discovery(&self, domain: &str) -> Result<DiscoveryDocument, Error> {
+            self.seen.lock().unwrap().push(domain.to_string());
+            self.docs
+                .iter()
+                .find(|d| d.entity == domain)
+                .cloned()
+                .ok_or_else(|| Error::Discovery(format!("no document for {}", domain)))
+        }
+    }
+
+    /// Attester documents are resolved only once the credential signature
+    /// has verified: a forged credential must not drive outbound fetches.
+    #[cfg(feature = "fetch")]
+    #[tokio::test]
+    async fn test_attesters_not_resolved_before_signature_check() {
+        let f = delegation_fixture();
+
+        // Genuine credential: issuer and attester are both resolved.
+        let resolver = RecordingResolver {
+            docs: vec![f.deployer_doc.clone(), f.maker_doc.clone()],
+            seen: Default::default(),
+        };
+        let r = verify_credential_with_async_resolver(
+            &f.jwt,
+            &resolver,
+            &mut KeyPinStore::new(),
+            Some("verifier.com"),
+            &VerifierConfig::default(),
+        )
+        .await;
+        assert!(r.valid, "{:?}", r);
+        assert_eq!(
+            *resolver.seen.lock().unwrap(),
+            vec!["example.com".to_string(), "maker.com".to_string()]
+        );
+
+        // Same claims signed by a key the issuer does not publish.
+        let other = crypto::generate_key_pair().unwrap();
+        let other_sk = crypto::load_signing_key(&other.private_key_pem).unwrap();
+        let (_, payload, _) = jwt::decode_jwt_unverified(&f.jwt).unwrap();
+        let forged = issue_credential(
+            &other_sk,
+            "deployer-2026-01",
+            "example.com",
+            "urn:agentpin:example.com:agent",
+            Some("verifier.com"),
+            f.caps.clone(),
+            None,
+            payload.delegation_chain,
+            3600,
+        )
+        .unwrap();
+        let resolver = RecordingResolver {
+            docs: vec![f.deployer_doc.clone(), f.maker_doc.clone()],
+            seen: Default::default(),
+        };
+        let r = verify_credential_with_async_resolver(
+            &forged,
+            &resolver,
+            &mut KeyPinStore::new(),
+            Some("verifier.com"),
+            &VerifierConfig::default(),
+        )
+        .await;
+        assert_eq!(r.error_code, Some(ErrorCode::SignatureInvalid));
+        assert_eq!(
+            *resolver.seen.lock().unwrap(),
+            vec!["example.com".to_string()]
+        );
+    }
+
+    /// `aud: ""` is a present claim that matches no verifier.
+    #[test]
+    fn test_empty_audience_claim_is_a_mismatch() {
+        let f = setup();
+        let sk = crypto::load_signing_key(&f.private_key_pem).unwrap();
+        let jwt_str = issue_credential(
+            &sk,
+            "test-2026-01",
+            "example.com",
+            "urn:agentpin:example.com:agent",
+            Some(""),
+            vec![Capability::from("read:data")],
+            None,
+            None,
+            3600,
+        )
+        .unwrap();
+        let result = verify_credential_offline(
+            &jwt_str,
+            &f.discovery,
+            None,
+            &mut KeyPinStore::new(),
+            Some("verifier.com"),
+            &f.config,
+        );
+        assert_eq!(result.error_code, Some(ErrorCode::AudienceMismatch));
     }
 }

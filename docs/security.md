@@ -168,6 +168,8 @@ Trust-On-First-Use pinning protects against key substitution attacks after initi
 2. Subsequent verifications: key must match the stored fingerprint
 3. Key change detected: verification fails with `KEY_PIN_MISMATCH`
 
+A new key is a mismatch even when the discovery document lists it next to a key that is already pinned. The document is not signed, so anyone able to serve it could list the pinned public key beside a key of their own. Verifiers that cannot coordinate rotations out of band can opt in to that continuity rule with `allow_unsigned_rotation` (JS `allowUnsignedRotation`, Go `AllowUnsignedRotation`, CLI `--allow-unsigned-rotation`); the result then reports `key_pinning.status: "rotated"` with a warning. Doing so trusts the discovery channel for every later key change.
+
 ### Pin Store Persistence
 
 Always persist the pin store between sessions:

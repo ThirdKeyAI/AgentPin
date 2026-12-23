@@ -8,6 +8,10 @@ import { fetchJsonBounded } from './net.js';
 import { signData, verifySignature, domainSeparatedInput, CTX_REVOCATION } from './crypto.js';
 import { jwkToPem } from './jwk.js';
 import { canonicalizeForSigning } from './a2a.js';
+import { checkKeyUsable } from './verification.js';
+
+/** Tolerated clock skew when rejecting a future `updated_at` or an expired signing key. */
+export const REVOCATION_CLOCK_SKEW_SECS = 60;
 
 /**
  * Build an empty revocation document.
@@ -108,7 +112,7 @@ export function checkRevocation(doc, jti, agentId, kid) {
  * Fetch a revocation document from a URL. Any failure, including HTTP 404,
  * throws so callers fail closed for an explicitly declared endpoint.
  * @param {string} url
- * @param {object} [opts] - Forwarded to `fetchJsonBounded`
+ * @param {object} [opts] - Forwarded to `fetchJsonBounded` (public-only by default)
  * @returns {Promise<object>}
  */
 export async function fetchRevocationDocument(url, opts = {}) {
@@ -167,8 +171,9 @@ export function signRevocationDocument(doc, privateKeyPem, kid) {
 
 /**
  * Validate a revocation document against the discovery document it belongs
- * to: wire version, entity binding, and (when present) its signature under
- * a key from `discovery.public_keys`.
+ * to: wire version, entity binding, an `updated_at` that parses and is not
+ * in the future (spec §8.3), and (when present) its signature under a key
+ * from `discovery.public_keys` that is unexpired and usable for signatures.
  * @param {object} doc
  * @param {object} discovery
  * @throws {AgentPinError} DISCOVERY_INVALID
@@ -186,12 +191,22 @@ export function verifyRevocationDocument(doc, discovery) {
     } catch (e) {
         throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, `Invalid revocation entity: ${e.message}`);
     }
+    if (!discovery || typeof discovery !== 'object') {
+        throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Discovery document is not an object');
+    }
     const discEntity = normalizeDomain(discovery.entity);
     if (docEntity !== discEntity) {
         throw new AgentPinError(
             ErrorCode.DISCOVERY_INVALID,
             `Revocation document entity '${doc.entity}' does not match discovery entity '${discovery.entity}'`
         );
+    }
+    const updated = typeof doc.updated_at === 'string' ? new Date(doc.updated_at).getTime() : NaN;
+    if (Number.isNaN(updated)) {
+        throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Revocation document updated_at is not RFC 3339');
+    }
+    if (updated > Date.now() + REVOCATION_CLOCK_SKEW_SECS * 1000) {
+        throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Revocation document updated_at is in the future');
     }
     // Structural check (AP-8): every entry must carry its identifying field.
     // An operator who publishes the wrong field name (e.g. "id") must get a
@@ -217,11 +232,23 @@ export function verifyRevocationDocument(doc, discovery) {
         if (typeof doc.kid !== 'string' || !doc.kid) {
             throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Signed revocation document has no kid');
         }
-        const jwk = (discovery.public_keys || []).find((k) => k.kid === doc.kid);
+        const keys = Array.isArray(discovery.public_keys) ? discovery.public_keys : [];
+        const jwk = keys.find((k) => k && k.kid === doc.kid);
         if (!jwk) {
             throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, `Revocation document kid '${doc.kid}' not found in discovery document`);
         }
-        const ok = verifySignature(jwkToPem(jwk), revocationSigningInput(doc), String(doc.signature));
+        // An expired or non-signature key must not be able to sign revocations.
+        try {
+            checkKeyUsable(jwk, Math.floor(Date.now() / 1000), REVOCATION_CLOCK_SKEW_SECS);
+        } catch (e) {
+            throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, `Revocation document signing key unusable: ${e.message}`);
+        }
+        let ok;
+        try {
+            ok = verifySignature(jwkToPem(jwk), revocationSigningInput(doc), String(doc.signature));
+        } catch {
+            ok = false;
+        }
         if (!ok) {
             throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Revocation document signature did not verify');
         }

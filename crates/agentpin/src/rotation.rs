@@ -1,5 +1,3 @@
-use chrono::Utc;
-
 use crate::crypto::{generate_key_id, generate_key_pair, load_verifying_key, KeyPair};
 use crate::error::Error;
 use crate::jwk::{verifying_key_to_jwk, Jwk};
@@ -38,7 +36,7 @@ pub fn prepare_rotation(old_kid: &str) -> Result<RotationPlan, Error> {
 /// keeping the old key active.  Updates the `updated_at` timestamp.
 pub fn apply_rotation(doc: &mut DiscoveryDocument, plan: &RotationPlan) -> Result<(), Error> {
     doc.public_keys.push(plan.new_jwk.clone());
-    doc.updated_at = Utc::now().to_rfc3339();
+    doc.updated_at = crate::clock::now_rfc3339();
     Ok(())
 }
 
@@ -54,7 +52,7 @@ pub fn complete_rotation(
     reason: RevocationReason,
 ) -> Result<(), Error> {
     doc.public_keys.retain(|k| k.kid != old_kid);
-    doc.updated_at = Utc::now().to_rfc3339();
+    doc.updated_at = crate::clock::now_rfc3339();
     add_revoked_key(revocation_doc, old_kid, reason);
     Ok(())
 }

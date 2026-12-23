@@ -13,7 +13,7 @@ Mismatch is fail-closed because a publisher who *intentionally* published a
 TXT record has signaled DNS is part of their trust chain.
 """
 
-from typing import Optional
+from typing import List, Optional
 
 from .jwk import jwk_thumbprint
 from .types import AgentPinError, ErrorCode
@@ -81,28 +81,85 @@ def parse_txt_record(value: str) -> dict:
     return {"version": version, "kid": kid, "fingerprint": fp}
 
 
-def verify_dns_match(discovery: dict, txt: dict) -> None:
+def _normalized_thumbprint(jwk: dict) -> str:
+    computed = jwk_thumbprint(jwk).lower()
+    return computed if computed.startswith(FP_PREFIX) else FP_PREFIX + computed
+
+
+def verify_dns_match(discovery: dict, txt: dict) -> List[str]:
     """Cross-check a parsed TXT record's fingerprint against a discovery doc.
 
-    Raises ``AgentPinError(DISCOVERY_INVALID)`` when no key in
-    ``discovery['public_keys']`` matches ``txt['fingerprint']`` (and
-    ``txt['kid']`` when present).
+    Returns the ``kid`` of every key that matches ``txt['fingerprint']`` (and
+    ``txt['kid']`` when present); never empty. Raises
+    ``AgentPinError(DISCOVERY_INVALID)`` when no key in
+    ``discovery['public_keys']`` matches.
+
+    Only the returned keys are DNS-anchored. The discovery document is
+    unsigned, so anyone able to serve it can keep the matching key and append
+    another. To accept a credential on the strength of the DNS record, use
+    :func:`verify_dns_signing_key`.
     """
     target = txt["fingerprint"].lower()
-    for jwk in discovery.get("public_keys", []):
-        computed = jwk_thumbprint(jwk).lower()
-        if not computed.startswith(FP_PREFIX):
-            computed = FP_PREFIX + computed
-        if computed != target:
-            continue
-        txt_kid = txt.get("kid")
-        if txt_kid and jwk.get("kid") != txt_kid:
-            continue
-        return
-    raise AgentPinError(
-        ErrorCode.DISCOVERY_INVALID,
-        f"DNS TXT fingerprint {target} does not match any key in the discovery document",
+    txt_kid = txt.get("kid")
+    matched = [
+        jwk.get("kid")
+        for jwk in discovery.get("public_keys", [])
+        if _normalized_thumbprint(jwk) == target
+        and (not txt_kid or jwk.get("kid") == txt_kid)
+    ]
+    if not matched:
+        raise AgentPinError(
+            ErrorCode.DISCOVERY_INVALID,
+            f"DNS TXT fingerprint {target} does not match any key in the discovery document",
+        )
+    return matched
+
+
+def verify_dns_signing_key(discovery: dict, txt: dict, signing_kid: str) -> None:
+    """Require that the key which signed a credential is the DNS-anchored one.
+
+    ``signing_kid`` is the ``kid`` from the credential's JWT header. Succeeds
+    only when the discovery document has a key with that ``kid`` and every key
+    with that ``kid`` has the thumbprint published in the TXT record. Raises
+    ``AgentPinError(DISCOVERY_INVALID)`` otherwise.
+    """
+    verify_dns_match(discovery, txt)
+    target = txt["fingerprint"].lower()
+    txt_kid = txt.get("kid")
+    candidates = [
+        jwk for jwk in discovery.get("public_keys", []) if jwk.get("kid") == signing_kid
+    ]
+    anchored = (
+        isinstance(signing_kid, str)
+        and bool(candidates)
+        and (not txt_kid or txt_kid == signing_kid)
+        and all(_normalized_thumbprint(jwk) == target for jwk in candidates)
     )
+    if not anchored:
+        raise AgentPinError(
+            ErrorCode.DISCOVERY_INVALID,
+            f"signing key '{signing_kid}' is not the key anchored by the DNS TXT record",
+        )
+
+
+def select_txt_record(values: List[str]) -> Optional[dict]:
+    """Choose the AgentPin record among the TXT values published at one name.
+
+    Every value is parsed and the first that parses is returned. Unrelated
+    TXT data is skipped; a value that is recognizably an AgentPin record but
+    malformed raises. ``None`` means no AgentPin record was published: the
+    cross-check did not run, which is not a pass.
+    """
+    malformed = None
+    for value in values:
+        try:
+            return parse_txt_record(value)
+        except AgentPinError as exc:
+            if malformed is None and "v=agentpin" in "".join(value.split()).lower():
+                malformed = exc
+    if malformed is not None:
+        raise malformed
+    return None
 
 
 def txt_record_name(domain: str) -> str:
@@ -115,14 +172,16 @@ def fetch_dns_txt(domain: str) -> Optional[dict]:
     """Fetch and parse the ``_agentpin.{domain}`` TXT record.
 
     Uses ``dnspython`` (an optional install). Returns:
-        - ``None`` when no ``_agentpin`` TXT record exists for the domain
+        - ``None`` when no ``_agentpin`` TXT record exists for the domain.
+          The cross-check did not run: treat the domain as unauthenticated
+          by DNS, not as verified
         - parsed record when present
     Raises ``AgentPinError(DISCOVERY_INVALID)`` when the record exists but is
     malformed, or ``AgentPinError(DISCOVERY_FETCH_FAILED)`` for other DNS
     errors.
 
-    When multiple TXT records exist at the same name, the first whose value
-    contains ``v=agentpin1`` is used.
+    When multiple TXT records exist at the same name, each is parsed and the
+    first that parses is used (see :func:`select_txt_record`).
     """
     try:
         import dns.exception
@@ -144,8 +203,6 @@ def fetch_dns_txt(domain: str) -> Optional[dict]:
             f"DNS TXT lookup failed for {name}: {exc}",
         ) from exc
 
-    for rdata in answers:
-        joined = b"".join(rdata.strings).decode("utf-8", errors="replace")
-        if "v=agentpin1" in joined:
-            return parse_txt_record(joined)
-    return None
+    return select_txt_record(
+        [b"".join(rdata.strings).decode("utf-8", errors="replace") for rdata in answers]
+    )

@@ -2,6 +2,8 @@
 
 import pytest
 
+from agentpin.types import AgentPinError
+
 from agentpin import (
     EntityType,
     generate_key_pair,
@@ -10,6 +12,8 @@ from agentpin import (
     pem_to_jwk,
     txt_record_name,
     verify_dns_match,
+    verify_dns_signing_key,
+    select_txt_record,
 )
 
 
@@ -133,3 +137,32 @@ def test_verify_mismatch_raises():
 def test_txt_record_name_strips_trailing_dot():
     assert txt_record_name("example.com") == "_agentpin.example.com"
     assert txt_record_name("example.com.") == "_agentpin.example.com"
+
+
+def test_only_the_matching_key_is_anchored_when_a_key_is_appended():
+    legit = pem_to_jwk(generate_key_pair()[1], "legit")
+    added = pem_to_jwk(generate_key_pair()[1], "added")
+    txt = {"kid": None, "fingerprint": _fp_for(legit)}
+    doc = _discovery([legit, added])
+    assert verify_dns_match(doc, txt) == ["legit"]
+    verify_dns_signing_key(doc, txt, "legit")
+    for kid in ("added", "absent"):
+        with pytest.raises(AgentPinError):
+            verify_dns_signing_key(doc, txt, kid)
+    # A second key reusing the anchored kid must not ride on the match.
+    shadowed = _discovery([legit, {**added, "kid": "legit"}])
+    with pytest.raises(AgentPinError):
+        verify_dns_signing_key(shadowed, txt, "legit")
+
+
+def test_select_finds_every_record_form_the_parser_accepts():
+    for value in ("V=agentpin1; fp=sha256:abc", "v = agentpin1 ; fp = sha256:abc"):
+        assert select_txt_record(["v=spf1 -all", value])["fingerprint"] == "sha256:abc"
+
+
+def test_select_absent_is_none_and_malformed_raises():
+    assert select_txt_record([]) is None
+    assert select_txt_record(["v=spf1 -all"]) is None
+    for value in ("v=agentpin1", "v = agentpin9; fp=sha256:abc"):
+        with pytest.raises(AgentPinError):
+            select_txt_record([value])

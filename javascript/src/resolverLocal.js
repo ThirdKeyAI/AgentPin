@@ -8,7 +8,8 @@
  * calls — supporting Symbiont's push-based external-agent registration flow.
  */
 
-import { verifyAgentpinExtension, extensionKeyThumbprint } from './a2a.js';
+import { verifyAgentpinExtension, extensionKeyThumbprint, validateAgentCard } from './a2a.js';
+import { checkKeyUsable } from './verification.js';
 import { jwkThumbprint } from './jwk.js';
 import { AllowedDomains } from './discovery.js';
 import { httpsUrlHost, normalizeDomain } from './domain.js';
@@ -68,18 +69,42 @@ function slug(input) {
  * rest of the AgentPin verification stack (TOFU pinning, revocation,
  * capability validation) runs against AgentCards unchanged.
  *
+ * A card carries no key expiry, revocation endpoint or agent status. When
+ * the domain's authoritative discovery document is available, pass it as
+ * `authoritative` so those are not lost on the AgentCard path:
+ *
+ * - the card key must be published there (by thumbprint) and pass the
+ *   verifier's key-usability check; the derived `public_keys` is that
+ *   published JWK, so its `kid` and `exp` are the authoritative ones;
+ * - `revocation_endpoint` is copied from the authoritative document;
+ * - the agent's `status` is the authoritative status of the declaration
+ *   with the same `agent_id` (`urn:agentpin:{domain}:{slug(name)}`), and
+ *   `active` only when the authoritative document does not declare it.
+ *
+ * Without `authoritative` (thumbprint-allowlisted or unanchored stores, an
+ * A2A resolver with the discovery binding disabled) there is no source for
+ * any of these: the key is the card's own, no revocation endpoint is set
+ * and the status is `active`. Pair such a resolver with one that supplies
+ * revocation data.
+ *
  * @param {object} card
+ * @param {object|null} [authoritative] - The endpoint domain's discovery document
  * @returns {object}
  */
-export function deriveDiscoveryFromCard(card) {
-    const ext = card.agentpin;
+export function deriveDiscoveryFromCard(card, authoritative = null) {
+    const ext = card && card.agentpin;
     if (!ext) {
         throw new AgentPinError(
             ErrorCode.DISCOVERY_INVALID,
             'AgentCard has no agentpin extension'
         );
     }
+    validateAgentCard(card);
     const domain = cardEndpointHost(card);
+    let publicKey = ext.public_key_jwk;
+    if (authoritative) {
+        publicKey = usableCardKeyIn(authoritative, card, domain);
+    }
 
     const capabilities = (card.skills || []).map((s) => s.id);
     const allowedDomains = card.capabilities ? card.capabilities.allowed_domains : undefined;
@@ -88,11 +113,16 @@ export function deriveDiscoveryFromCard(card) {
         : { allowed_domains: [...allowedDomains] };
 
     const agentId = `urn:agentpin:${domain}:${slug(card.name)}`;
+    let status = AgentStatus.ACTIVE;
+    if (authoritative && Array.isArray(authoritative.agents)) {
+        const declared = authoritative.agents.find((a) => a && a.agent_id === agentId);
+        if (declared) status = declared.status;
+    }
     const agent = {
         agent_id: agentId,
         name: card.name,
         capabilities,
-        status: AgentStatus.ACTIVE,
+        status,
     };
     if (card.description !== undefined && card.description !== null) {
         agent.description = card.description;
@@ -104,16 +134,69 @@ export function deriveDiscoveryFromCard(card) {
         agent.constraints = constraints;
     }
 
-    return {
+    const doc = {
         agentpin_version: '0.1',
         entity: domain,
         entity_type: EntityType.BOTH,
-        public_keys: [ext.public_key_jwk],
+        public_keys: [publicKey],
         agents: [agent],
         a2a_endpoint: ext.agentpin_endpoint,
         max_delegation_depth: 0,
         updated_at: new Date().toISOString(),
     };
+    if (authoritative && authoritative.revocation_endpoint !== undefined && authoritative.revocation_endpoint !== null) {
+        doc.revocation_endpoint = authoritative.revocation_endpoint;
+    }
+    return doc;
+}
+
+/**
+ * The JWK in `doc.public_keys` whose RFC 7638 thumbprint equals the card's
+ * extension key, or `null`.
+ * @param {object} doc
+ * @param {object} card
+ * @returns {object|null}
+ */
+export function matchedCardKey(doc, card) {
+    const ext = card && card.agentpin;
+    if (!ext || !doc || !Array.isArray(doc.public_keys)) return null;
+    let tp;
+    try {
+        tp = extensionKeyThumbprint(ext);
+    } catch {
+        return null;
+    }
+    return doc.public_keys.find((k) => {
+        try {
+            return k && typeof k === 'object' && jwkThumbprint(k) === tp;
+        } catch {
+            return false;
+        }
+    }) || null;
+}
+
+/**
+ * Spec §4.10.4 step 5 plus the key-usability check: return the authoritative
+ * JWK matching the card key, or throw DISCOVERY_INVALID when it is not
+ * published or is expired / not usable for signatures.
+ */
+function usableCardKeyIn(authoritative, card, domain) {
+    const key = matchedCardKey(authoritative, card);
+    if (!key) {
+        throw new AgentPinError(
+            ErrorCode.DISCOVERY_INVALID,
+            `AgentCard key for ${domain} is not published in the domain's discovery document`
+        );
+    }
+    try {
+        checkKeyUsable(key, Math.floor(Date.now() / 1000), 60);
+    } catch (e) {
+        throw new AgentPinError(
+            ErrorCode.DISCOVERY_INVALID,
+            `AgentCard key for ${domain} is not usable: ${(e && e.message) || e}`
+        );
+    }
+    return key;
 }
 
 /**
@@ -124,10 +207,7 @@ export function deriveDiscoveryFromCard(card) {
  * @returns {boolean}
  */
 export function cardKeyPublishedIn(doc, card) {
-    const ext = card && card.agentpin;
-    if (!ext || !doc || !Array.isArray(doc.public_keys)) return false;
-    const tp = extensionKeyThumbprint(ext);
-    return doc.public_keys.some((k) => jwkThumbprint(k) === tp);
+    return matchedCardKey(doc, card) !== null;
 }
 
 /**
@@ -148,7 +228,10 @@ export function cardKeyPublishedIn(doc, card) {
  *   refuses every registration until `trustThumbprint` is called);
  * - `{ resolver }` — the card key must be published, by thumbprint, in the
  *   endpoint domain's discovery document as returned by
- *   `resolver.resolveDiscovery(domain)`;
+ *   `resolver.resolveDiscovery(domain)`. The resolver is consulted again on
+ *   every `resolveDiscovery` / `resolveRevocation`, so a key that has been
+ *   removed or has expired, a suspended agent and the domain's revocation
+ *   document all take effect after registration;
  * - `{ unanchored: true }` — explicit opt-out for callers whose registration
  *   channel already authenticates the registrant for the domain it claims
  *   (the "documented substitute provenance check" the spec allows).
@@ -182,21 +265,34 @@ export class LocalAgentCardStore {
         this._trusted.add(thumbprint);
     }
 
+    /** The anchor resolver's discovery document for `domain` (resolver-anchored stores only). */
+    _authoritative(domain) {
+        const doc = this._resolver.resolveDiscovery(domain);
+        if (doc && typeof doc.then === 'function') {
+            throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'LocalAgentCardStore requires a synchronous resolver');
+        }
+        if (!doc || typeof doc !== 'object') {
+            throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, `No discovery document for '${domain}'`);
+        }
+        return doc;
+    }
+
+    /**
+     * Check the trust anchor; returns the authoritative discovery document
+     * for resolver-anchored stores and `null` otherwise.
+     */
     _checkAnchor(card, domain) {
         const tp = extensionKeyThumbprint(card.agentpin);
-        if (this._unanchored) return;
+        if (this._unanchored) return null;
         if (this._resolver) {
-            const doc = this._resolver.resolveDiscovery(domain);
-            if (doc && typeof doc.then === 'function') {
-                throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'LocalAgentCardStore requires a synchronous resolver');
-            }
+            const doc = this._authoritative(domain);
             if (!cardKeyPublishedIn(doc, card)) {
                 throw new AgentPinError(
                     ErrorCode.DISCOVERY_INVALID,
                     `AgentCard key ${tp} is not published in the discovery document for '${domain}'`
                 );
             }
-            return;
+            return doc;
         }
         if (!this._trusted.has(tp)) {
             throw new AgentPinError(
@@ -204,6 +300,7 @@ export class LocalAgentCardStore {
                 `AgentCard key ${tp} is not a trusted thumbprint for domain '${domain}'`
             );
         }
+        return null;
     }
 
     /**
@@ -217,8 +314,8 @@ export class LocalAgentCardStore {
     register(card) {
         verifyAgentpinExtension(card);
         const domain = cardEndpointHost(card);
-        this._checkAnchor(card, domain);
-        const discovery = deriveDiscoveryFromCard(card);
+        const authoritative = this._checkAnchor(card, domain);
+        const discovery = deriveDiscoveryFromCard(card, authoritative);
         this._cards.set(domain, card);
         this._docs.set(domain, discovery);
     }
@@ -270,22 +367,35 @@ export class LocalAgentCardStore {
      * @returns {object}
      */
     resolveDiscovery(domain) {
-        const doc = this._docs.get(storeKey(domain));
+        const key = storeKey(domain);
+        const doc = this._docs.get(key);
         if (!doc) {
             throw new AgentPinError(
                 ErrorCode.DISCOVERY_INVALID,
                 `Domain '${domain}' not in LocalAgentCardStore`
             );
         }
+        // Resolver-anchored: re-derive against the current authoritative
+        // document so a removed or expired key and a changed agent status
+        // are not frozen at registration time.
+        if (this._resolver) {
+            return deriveDiscoveryFromCard(this._cards.get(key), this._authoritative(key));
+        }
         return doc;
     }
 
     /**
-     * The store doesn't carry revocation data — pair with an HTTP or file
-     * resolver for revocation. Always returns `null`.
+     * Resolver-anchored stores return the anchor resolver's revocation
+     * document for the domain (errors propagate, so callers fail closed).
+     * Thumbprint-allowlisted and unanchored stores have no authoritative
+     * source and return `null`: pair them with a resolver that supplies
+     * revocation data.
      */
-    resolveRevocation(_domain, _discovery) {
-        return null;
+    resolveRevocation(domain, _discovery) {
+        if (!this._resolver || typeof this._resolver.resolveRevocation !== 'function') return null;
+        const key = storeKey(domain);
+        if (!this._cards.has(key)) return null;
+        return this._resolver.resolveRevocation(key, this._authoritative(key)) ?? null;
     }
 
     /**

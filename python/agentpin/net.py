@@ -11,13 +11,14 @@ transport detail).
 
 import http.client
 import ipaddress
-import json
 import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Tuple, Union
 
+from . import strict_json
 from .types import AgentPinError, ErrorCode
 
 DEFAULT_TIMEOUT_SECS = 10.0
@@ -25,6 +26,10 @@ DEFAULT_MAX_RESPONSE_BYTES = 1 << 20
 
 
 def _default_http_get(url: str, **kwargs: Any) -> Any:
+    """Placeholder for the built-in transport: while :data:`http_get` is this
+    function, :func:`fetch_json_bounded` fetches through
+    :func:`fetch_bounded` (address guard, pinned connection, total deadline)
+    and never calls it."""
     import requests  # local import keeps `requests` an optional dependency
 
     return requests.get(url, **kwargs)
@@ -54,13 +59,37 @@ def fetch_json_bounded(
     timeout: float = DEFAULT_TIMEOUT_SECS,
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     http_get_impl: Optional[Callable[..., Any]] = None,
+    public_only: bool = True,
 ) -> Optional[Any]:
     """GET ``url`` and return its parsed JSON body, or ``None`` on HTTP 404.
 
     Rejects redirects, non-success statuses, non-JSON content types and
-    bodies larger than ``max_bytes``.
+    bodies larger than ``max_bytes``. ``timeout`` is a total wall-clock
+    deadline for the whole fetch (connect, headers and body), not a
+    per-read timeout. JSON ``NaN``/``Infinity`` literals are rejected.
+
+    With ``public_only`` (default) hosts that are or resolve to loopback,
+    private, link-local or other non-public addresses are refused, as for
+    Web Bot Auth directories (see :func:`fetch_bounded`). Only disable it
+    for tests against local servers. An injected ``http_get_impl`` (or a
+    replaced :data:`http_get`) does its own connecting, so the address
+    guard does not apply to it; the deadline is then enforced between body
+    chunks.
     """
     get = http_get_impl or http_get
+    if get is _default_http_get:
+        resp = fetch_bounded(url, "application/json", timeout=timeout, max_bytes=max_bytes, public_only=public_only)
+        if resp.status == 404:
+            return None
+        if not 200 <= resp.status < 300:
+            raise _fail(f"HTTP {resp.status} fetching {url}")
+        if not _is_json_content_type(next((v for k, v in resp.headers if k == "content-type"), None)):
+            raise _fail(f"Response from {url} is not application/json")
+        try:
+            return strict_json.loads(resp.body.decode("utf-8"))
+        except Exception:
+            raise _fail(f"Invalid JSON from {url}") from None
+    deadline = time.monotonic() + timeout
     try:
         resp = get(
             url,
@@ -94,6 +123,8 @@ def fetch_json_bounded(
         total = 0
         try:
             for chunk in resp.iter_content(chunk_size=8192):
+                if time.monotonic() > deadline:
+                    raise _fail(f"Timed out reading response from {url}")
                 if not chunk:
                     continue
                 total += len(chunk)
@@ -105,7 +136,7 @@ def fetch_json_bounded(
         except Exception:
             raise _fail(f"Failed to read response from {url}") from None
         try:
-            return json.loads(b"".join(chunks).decode("utf-8"))
+            return strict_json.loads(b"".join(chunks).decode("utf-8"))
         except Exception:
             raise _fail(f"Invalid JSON from {url}") from None
     finally:
@@ -258,6 +289,44 @@ def fetch_bounded(
     addresses = _resolve(u.host, port, public_only)
     target = u.path + ("?" + u.query if u.query is not None else "")
     conn_cls = _PinnedHTTPSConnection if u.scheme == "https" else _PinnedHTTPConnection
+    # Socket timeouts bound each read, not the exchange: a peer that drips
+    # one byte per interval would otherwise hold the fetch open for as long
+    # as it likes. The watchdog shuts the socket down at the deadline, which
+    # ends any read in progress.
+    current: List[Any] = [None]
+    timed_out = threading.Event()
+
+    def _expire() -> None:
+        timed_out.set()
+        sock = getattr(current[0], "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    watchdog = threading.Timer(max(deadline - time.monotonic(), 0), _expire)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        return _exchange(url, u, port, addresses, target, conn_cls, accept, deadline, max_bytes, current, timed_out)
+    finally:
+        watchdog.cancel()
+
+
+def _exchange(
+    url: str,
+    u: Any,
+    port: int,
+    addresses: List[str],
+    target: str,
+    conn_cls: Any,
+    accept: str,
+    deadline: float,
+    max_bytes: int,
+    current: List[Any],
+    timed_out: threading.Event,
+) -> FetchedResponse:
     resp = None
     conn = None
     for address in addresses:
@@ -265,6 +334,7 @@ def fetch_bounded(
         if remaining <= 0:
             break
         conn = conn_cls(u.host, port, address, remaining)
+        current[0] = conn
         try:
             conn.request("GET", target, headers={"Accept": accept, "Accept-Encoding": "identity"})
             resp = conn.getresponse()
@@ -296,6 +366,8 @@ def fetch_bounded(
                 chunk = resp.read1(8192)
             except (OSError, http.client.HTTPException):
                 raise _fail(f"Failed to read response from {url}") from None
+            if timed_out.is_set():
+                raise _fail(f"Timed out reading response from {url}")
             if not chunk:
                 break
             if len(body) + len(chunk) > max_bytes:

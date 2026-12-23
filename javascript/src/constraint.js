@@ -80,12 +80,49 @@ function validateRateLimitField(rate) {
     }
 }
 
+function isStringArray(v) {
+    return Array.isArray(v) && v.every((s) => typeof s === 'string');
+}
+
+/**
+ * Reject constraints whose fields have the wrong type or an unknown enum
+ * value. Comparisons on mistyped values (`undefined > 2`, `[] < "09:00"`)
+ * are silently false in JavaScript, which would let a malformed constraint
+ * pass as "narrower".
+ * @param {*} c
+ * @param {string} side - "discovery" or "credential", for the message
+ */
+function validateConstraintTypes(c, side) {
+    if (typeof c !== 'object' || Array.isArray(c)) throw new Error(`${side} constraints must be an object`);
+    for (const field of ['allowed_domains', 'denied_domains', 'ip_allowlist']) {
+        if (present(c[field]) && !isStringArray(c[field])) {
+            throw new Error(`${side} ${field} must be an array of strings`);
+        }
+    }
+    if (present(c.rate_limit) && typeof c.rate_limit !== 'string') {
+        throw new Error(`${side} rate_limit must be a string`);
+    }
+    validateRateLimitField(c.rate_limit);
+    if (present(c.data_classification_max) &&
+        !(typeof c.data_classification_max === 'string' && Object.hasOwn(DATA_CLASSIFICATION_ORDER, c.data_classification_max))) {
+        throw new Error(`${side} data_classification_max '${c.data_classification_max}' is not a known classification`);
+    }
+    if (present(c.valid_hours)) {
+        const h = c.valid_hours;
+        if (typeof h !== 'object' || Array.isArray(h) ||
+            typeof h.start !== 'string' || typeof h.end !== 'string' || typeof h.timezone !== 'string') {
+            throw new Error(`${side} valid_hours must have string start, end and timezone`);
+        }
+    }
+}
+
 /**
  * Compute the effective constraints of a credential: the discovery
  * declaration's defaults narrowed by whatever the credential declares
  * (AP-15). Every field is compared; the credential may only narrow, never
  * widen, and omitting a field inherits the discovery default instead of
- * silently dropping it. An unparsable rate_limit on either side throws.
+ * silently dropping it. An unparsable rate_limit, a mistyped field or an
+ * unknown data_classification_max on either side throws.
  *
  * @param {object|null|undefined} discovery
  * @param {object|null|undefined} credential
@@ -93,27 +130,24 @@ function validateRateLimitField(rate) {
  * @throws {Error} when the credential widens a discovery constraint
  */
 export function mergeConstraints(discovery, credential) {
-    if (!discovery && !credential) return null;
-    if (!credential) return { ...discovery };
-    if (!discovery) {
-        validateRateLimitField(credential.rate_limit);
-        return { ...credential };
-    }
+    if (!present(discovery) && !present(credential)) return null;
+    if (present(discovery)) validateConstraintTypes(discovery, 'discovery');
+    if (present(credential)) validateConstraintTypes(credential, 'credential');
+    if (!present(credential)) return { ...discovery };
+    if (!present(discovery)) return { ...credential };
     const merged = { ...discovery };
 
     if (present(credential.data_classification_max)) {
         if (present(discovery.data_classification_max)) {
             const discOrder = DATA_CLASSIFICATION_ORDER[discovery.data_classification_max];
             const credOrder = DATA_CLASSIFICATION_ORDER[credential.data_classification_max];
-            if (discOrder === undefined || credOrder === undefined || credOrder > discOrder) {
+            if (credOrder > discOrder) {
                 throw new Error(`data_classification_max ${credential.data_classification_max} exceeds discovery maximum ${discovery.data_classification_max}`);
             }
         }
         merged.data_classification_max = credential.data_classification_max;
     }
 
-    validateRateLimitField(discovery.rate_limit);
-    validateRateLimitField(credential.rate_limit);
     if (present(credential.rate_limit)) {
         if (present(discovery.rate_limit) && parseRateLimit(credential.rate_limit) > parseRateLimit(discovery.rate_limit)) {
             throw new Error(`rate_limit ${credential.rate_limit} exceeds discovery limit ${discovery.rate_limit}`);

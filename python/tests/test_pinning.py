@@ -113,8 +113,23 @@ class TestKeySetPinning:
         store = KeyPinStore()
         old, new = make_test_jwk("old", "x-old"), make_test_jwk("new", "x-new")
         store.check_and_pin("example.com", old)
-        assert store.check_and_pin_set("example.com", new, [old, new]) == PinningResult.ROTATED
+        assert (
+            store.check_and_pin_set("example.com", new, [old, new], allow_unsigned_rotation=True)
+            == PinningResult.ROTATED
+        )
         assert store.check_and_pin("example.com", new) == PinningResult.MATCHED
+
+    def test_unsigned_rotation_is_a_mismatch_by_default(self):
+        # The discovery document is unsigned: listing a pinned key next to a
+        # new one proves nothing about who added the new one.
+        store = KeyPinStore()
+        old, new = make_test_jwk("old", "x-old"), make_test_jwk("new", "x-new")
+        store.check_and_pin("example.com", old)
+        assert store.check_and_pin_set("example.com", new, [old, new]) == PinningResult.CHANGED
+        assert len(store.get_domain("example.com")["pinned_keys"]) == 1
+        with pytest.raises(AgentPinError):
+            check_pinning_set(store, "example.com", new, [old, new])
+        assert check_pinning_set(store, "example.com", new, [old, new], True) == PinningResult.ROTATED
 
     def test_rotation_without_continuity_is_mismatch(self):
         store = KeyPinStore()
