@@ -178,6 +178,11 @@ defaults" before upgrading.
 - Rust: `serde_json` floor raised to 1.0.157 (RUSTSEC-2026-0650, -0649,
   -0659); lockfile updates for `url` 2.5.9 (RUSTSEC-2026-0592), `ecdsa`
   0.17.1 and `pin-project-lite` 0.2.19 (previous versions yanked).
+- Rust: `ed25519-dalek` 3 (curve25519-dalek 5.1, RUSTSEC-2026-0620), and
+  `chrono` replaced by `time` (RUSTSEC-2026-0543, unmaintained). The new
+  `agentpin::clock` module has the timestamp helpers. Timestamps the Rust
+  SDK writes are now whole-second UTC (`2026-12-22T10:00:00Z`) instead of
+  `+00:00` with nanoseconds; every SDK already parses both.
 - Go: `golang.org/x/net` v0.64.0 and toolchain go1.26.12 (GO-2026-7051,
   GO-2026-7052).
 - CI: workflows run with `contents: read`; the documentation workflow

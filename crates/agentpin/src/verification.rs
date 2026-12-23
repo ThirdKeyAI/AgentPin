@@ -1,4 +1,3 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::credential::validate_credential_against_discovery;
@@ -315,12 +314,11 @@ fn verify_delegation_chain(
 /// `key_ops` exclude `verify` (spec §4.4; AP-20, AP-21).
 pub fn check_key_usable(jwk: &crate::jwk::Jwk, now: i64, skew: i64) -> Result<(), Error> {
     if let Some(ref exp_str) = jwk.exp {
-        let exp_dt =
-            chrono::DateTime::parse_from_rfc3339(exp_str).map_err(|_| Error::Verification {
-                code: ErrorCode::KeyExpired,
-                message: format!("Key '{}' has an unparsable exp '{}'", jwk.kid, exp_str),
-            })?;
-        if exp_dt.timestamp() < now - skew {
+        let exp_dt = crate::clock::parse_rfc3339(exp_str).ok_or_else(|| Error::Verification {
+            code: ErrorCode::KeyExpired,
+            message: format!("Key '{}' has an unparsable exp '{}'", jwk.kid, exp_str),
+        })?;
+        if exp_dt < now - skew {
             return Err(Error::Verification {
                 code: ErrorCode::KeyExpired,
                 message: format!("Key '{}' has expired", jwk.kid),
@@ -376,7 +374,7 @@ fn verify_credential_core(
     };
 
     // Step 2: Check temporal validity
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_unix();
     let skew = config.clock_skew_secs;
 
     if payload.iat > now + skew {
@@ -644,13 +642,13 @@ fn verify_credential_core(
         Ok(PinningResult::FirstUse) => {
             result.key_pinning = Some(KeyPinningStatus {
                 status: "first_use".to_string(),
-                first_seen: Some(Utc::now().to_rfc3339()),
+                first_seen: Some(crate::clock::now_rfc3339()),
             });
         }
         Ok(PinningResult::Rotated) => {
             result.key_pinning = Some(KeyPinningStatus {
                 status: "rotated".to_string(),
-                first_seen: Some(Utc::now().to_rfc3339()),
+                first_seen: Some(crate::clock::now_rfc3339()),
             });
             result.warnings.push(format!(
                 "Key '{}' for '{}' was pinned by rotation continuity",
@@ -1590,7 +1588,7 @@ mod tests {
             ..Default::default()
         };
         let mut stale = f.revocation.clone();
-        stale.updated_at = (Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339();
+        stale.updated_at = crate::clock::rfc3339(crate::clock::now_unix() - 3600);
         let r = run(&f, &stale, &aged);
         assert_eq!(r.error_code, Some(ErrorCode::DiscoveryInvalid));
         let fresh = f.revocation.clone();
@@ -1620,7 +1618,7 @@ mod tests {
     fn test_malformed_claims_rejected() {
         let f = setup();
         let sk = crypto::load_signing_key(&f.private_key_pem).unwrap();
-        let now = Utc::now().timestamp();
+        let now = crate::clock::now_unix();
         let base = r#""iss":"example.com","sub":"urn:agentpin:example.com:agent","jti":"j","agentpin_version":"0.1","capabilities":["read:data"]"#;
         let cases = [
             format!("{{{},\"iat\":{}}}", base, now),

@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use chrono::Utc;
-
 use crate::error::{Error, ErrorCode};
 use crate::jwk::{jwk_thumbprint, Jwk};
 use crate::types::pinning::{PinnedDomain, PinnedKey, TrustLevel};
@@ -89,7 +87,7 @@ impl KeyPinStore {
     ) -> PinningResult {
         let domain = &pin_key(domain);
         let key_hash = jwk_thumbprint(jwk);
-        let now = Utc::now().to_rfc3339();
+        let now = crate::clock::now_rfc3339();
 
         let Some(pinned) = self.domains.get_mut(domain) else {
             // First time seeing this domain — TOFU pin the whole key set.
@@ -133,7 +131,7 @@ impl KeyPinStore {
     pub fn add_key(&mut self, domain: &str, jwk: &Jwk) {
         let domain = &pin_key(domain);
         let key_hash = jwk_thumbprint(jwk);
-        let now = Utc::now().to_rfc3339();
+        let now = crate::clock::now_rfc3339();
 
         let pinned = self
             .domains

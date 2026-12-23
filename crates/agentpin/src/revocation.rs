@@ -1,5 +1,3 @@
-use chrono::Utc;
-
 use crate::error::Error;
 use crate::types::revocation::{
     RevocationDocument, RevocationReason, RevokedAgent, RevokedCredential, RevokedKey,
@@ -10,7 +8,7 @@ pub fn build_revocation_document(entity: &str) -> RevocationDocument {
     RevocationDocument {
         agentpin_version: "0.1".to_string(),
         entity: entity.to_string(),
-        updated_at: Utc::now().to_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         revoked_credentials: vec![],
         revoked_agents: vec![],
         revoked_keys: vec![],
@@ -23,30 +21,30 @@ pub fn build_revocation_document(entity: &str) -> RevocationDocument {
 pub fn add_revoked_credential(doc: &mut RevocationDocument, jti: &str, reason: RevocationReason) {
     doc.revoked_credentials.push(RevokedCredential {
         jti: jti.to_string(),
-        revoked_at: Utc::now().to_rfc3339(),
+        revoked_at: crate::clock::now_rfc3339(),
         reason,
     });
-    doc.updated_at = Utc::now().to_rfc3339();
+    doc.updated_at = crate::clock::now_rfc3339();
 }
 
 /// Add a revoked agent to the document.
 pub fn add_revoked_agent(doc: &mut RevocationDocument, agent_id: &str, reason: RevocationReason) {
     doc.revoked_agents.push(RevokedAgent {
         agent_id: agent_id.to_string(),
-        revoked_at: Utc::now().to_rfc3339(),
+        revoked_at: crate::clock::now_rfc3339(),
         reason,
     });
-    doc.updated_at = Utc::now().to_rfc3339();
+    doc.updated_at = crate::clock::now_rfc3339();
 }
 
 /// Add a revoked key to the document.
 pub fn add_revoked_key(doc: &mut RevocationDocument, kid: &str, reason: RevocationReason) {
     doc.revoked_keys.push(RevokedKey {
         kid: kid.to_string(),
-        revoked_at: Utc::now().to_rfc3339(),
+        revoked_at: crate::clock::now_rfc3339(),
         reason,
     });
-    doc.updated_at = Utc::now().to_rfc3339();
+    doc.updated_at = crate::clock::now_rfc3339();
 }
 
 /// Check if a credential is revoked. Returns error with the matching reason if revoked.
@@ -172,11 +170,11 @@ pub fn verify_revocation_document(
     }
     // Spec §8.3: an updated_at that is unparsable or in the future (beyond
     // clock skew) is invalid.
-    let now = Utc::now().timestamp();
-    let updated = chrono::DateTime::parse_from_rfc3339(&doc.updated_at).map_err(|_| {
+    let now = crate::clock::now_unix();
+    let updated = crate::clock::parse_rfc3339(&doc.updated_at).ok_or_else(|| {
         Error::Revocation("Revocation document updated_at is not RFC 3339".to_string())
     })?;
-    if updated.timestamp() > now + REVOCATION_CLOCK_SKEW_SECS {
+    if updated > now + REVOCATION_CLOCK_SKEW_SECS {
         return Err(Error::Revocation(
             "Revocation document updated_at is in the future".to_string(),
         ));
@@ -213,10 +211,10 @@ pub fn check_revocation_freshness(
     doc: &RevocationDocument,
     max_age_secs: i64,
 ) -> Result<(), Error> {
-    let updated = chrono::DateTime::parse_from_rfc3339(&doc.updated_at).map_err(|_| {
+    let updated = crate::clock::parse_rfc3339(&doc.updated_at).ok_or_else(|| {
         Error::Revocation("Revocation document updated_at is not RFC 3339".to_string())
     })?;
-    let age = Utc::now().timestamp() - updated.timestamp();
+    let age = crate::clock::now_unix() - updated;
     if age > max_age_secs {
         return Err(Error::Revocation(format!(
             "Revocation document is stale ({} seconds old, max {})",
@@ -308,7 +306,7 @@ mod tests {
     fn test_revocation_freshness() {
         let mut doc = build_revocation_document("example.com");
         assert!(check_revocation_freshness(&doc, 3600).is_ok());
-        doc.updated_at = (Utc::now() - chrono::Duration::seconds(7200)).to_rfc3339();
+        doc.updated_at = crate::clock::rfc3339(crate::clock::now_unix() - 7200);
         assert!(check_revocation_freshness(&doc, 3600).is_err());
         doc.updated_at = "yesterday".to_string();
         assert!(check_revocation_freshness(&doc, 3600).is_err());
@@ -322,9 +320,9 @@ mod tests {
         let jwk = crate::jwk::pem_to_jwk(&kp.public_key_pem, "k1").unwrap();
         let discovery = discovery_with(jwk, "example.com");
         let mut doc = build_revocation_document("example.com");
-        doc.updated_at = (Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        doc.updated_at = crate::clock::rfc3339(crate::clock::now_unix() + 30);
         assert!(verify_revocation_document(&doc, &discovery).is_ok());
-        doc.updated_at = (Utc::now() + chrono::Duration::seconds(3600)).to_rfc3339();
+        doc.updated_at = crate::clock::rfc3339(crate::clock::now_unix() + 3600);
         assert!(verify_revocation_document(&doc, &discovery).is_err());
         doc.updated_at = "yesterday".to_string();
         assert!(verify_revocation_document(&doc, &discovery).is_err());

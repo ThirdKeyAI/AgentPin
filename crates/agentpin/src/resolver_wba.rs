@@ -13,7 +13,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::httpsig::PublicKey;
-use chrono::Utc;
 
 use crate::error::Error;
 use crate::httpsig::HttpRequest;
@@ -120,7 +119,7 @@ pub async fn fetch_directory(
             &resp.body,
             &resp.headers,
             &authority,
-            Utc::now().timestamp(),
+            crate::clock::now_unix(),
             60,
         )?
     } else {
@@ -234,7 +233,7 @@ impl AsyncKeyLookup for CachingDirectoryResolver {
         } else {
             signature_agent.to_string()
         };
-        let now = Utc::now().timestamp();
+        let now = crate::clock::now_unix();
         if let Some(dir) = self.cached(&url, true) {
             if let Some(k) = find_key(&dir, keyid, now, 60) {
                 return Ok(Some(k));
@@ -274,7 +273,7 @@ pub async fn verify_request_async(
     keys: &dyn AsyncKeyLookup,
     opts: &VerifyOptions,
 ) -> WbaOutcome {
-    let now = opts.now.unwrap_or_else(|| Utc::now().timestamp());
+    let now = opts.now.unwrap_or_else(crate::clock::now_unix);
     let (candidates, invalid) = match candidates(req, opts, now) {
         Ok(v) => v,
         Err(outcome) => return outcome,
@@ -366,7 +365,7 @@ mod tests {
                 &body,
                 &authority,
                 std::slice::from_ref(&key),
-                Utc::now().timestamp(),
+                crate::clock::now_unix(),
                 3600,
             )
             .unwrap();

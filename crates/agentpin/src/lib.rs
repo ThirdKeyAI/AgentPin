@@ -9,6 +9,7 @@ pub mod resolver;
 pub mod types;
 
 pub mod bundle;
+pub mod clock;
 pub mod credential;
 pub mod delegation;
 pub mod discovery;

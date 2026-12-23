@@ -430,7 +430,7 @@ pub(crate) fn derive_discovery_from_card(card: &A2aAgentCard) -> Result<Discover
         a2a_endpoint: Some(extension.agentpin_endpoint.clone()),
         web_bot_auth: None,
         max_delegation_depth: 0,
-        updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        updated_at: crate::clock::now_rfc3339(),
     })
 }
 
@@ -465,7 +465,7 @@ pub(crate) fn derive_bound_discovery(
         })?;
     crate::verification::check_key_usable(
         published,
-        chrono::Utc::now().timestamp(),
+        crate::clock::now_unix(),
         CARD_KEY_CLOCK_SKEW_SECS,
     )
     .map_err(|e| Error::Discovery(format!("AgentCard key is not usable: {}", e)))?;

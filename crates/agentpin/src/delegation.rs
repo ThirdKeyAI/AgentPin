@@ -16,7 +16,6 @@
 //! bounds its lifetime. The context label keeps attestation signatures
 //! disjoint from credential, challenge-response and AgentCard signatures.
 
-use chrono::Utc;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
 use crate::crypto::{self, CTX_ATTESTATION};
@@ -139,7 +138,7 @@ pub fn verify_attestation(
     capabilities: &[Capability],
 ) -> Result<(), Error> {
     if let Some(exp) = attestation.exp {
-        if exp < Utc::now().timestamp() {
+        if exp < crate::clock::now_unix() {
             return Err(Error::Verification {
                 code: ErrorCode::DelegationInvalid,
                 message: format!(
@@ -303,7 +302,7 @@ mod tests {
     fn test_attestation_expiry() {
         let (sk, vk) = keys();
         let caps = vec![Capability::from("read:data")];
-        let now = Utc::now().timestamp();
+        let now = crate::clock::now_unix();
         let fresh = create_attestation_with_expiry(
             &sk,
             "kid",

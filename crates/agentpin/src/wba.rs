@@ -17,7 +17,6 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64URL},
     Engine,
 };
-use chrono::Utc;
 use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, EncodePrivateKey};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -59,7 +58,9 @@ fn wba_err(msg: impl Into<String>) -> Error {
 
 /// Generate a new Ed25519 signing key from OS randomness.
 pub fn generate_signing_key() -> SigningKey {
-    SigningKey::generate(&mut rand_core::OsRng)
+    let mut secret = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, secret.as_mut());
+    SigningKey::from_bytes(&secret)
 }
 
 /// Load a signing key from PEM: Ed25519 or RSA (PKCS#8 or PKCS#1).
@@ -425,7 +426,7 @@ pub fn sign_request(
         }
     }
 
-    let created = opts.created.unwrap_or_else(|| Utc::now().timestamp());
+    let created = opts.created.unwrap_or_else(crate::clock::now_unix);
     let mut params = vec![
         Param::Created(created),
         Param::KeyId(thumbprint(&signing_key.public_key())),
@@ -601,7 +602,7 @@ impl KeyLookup for DirectoryKeyStore {
         Ok(find_key(
             dir,
             keyid,
-            Utc::now().timestamp(),
+            crate::clock::now_unix(),
             self.clock_skew_secs,
         ))
     }
@@ -808,7 +809,7 @@ pub(crate) fn worse(current: Option<WbaOutcome>, next: WbaOutcome) -> Option<Wba
 /// check, else `Unverified`. Set [`VerifyOptions::nonce_store`] to reject
 /// replays (§5.2.3).
 pub fn verify_request(req: &HttpRequest, keys: &dyn KeyLookup, opts: &VerifyOptions) -> WbaOutcome {
-    let now = opts.now.unwrap_or_else(|| Utc::now().timestamp());
+    let now = opts.now.unwrap_or_else(crate::clock::now_unix);
     let (candidates, invalid) = match candidates(req, opts, now) {
         Ok(v) => v,
         Err(outcome) => return outcome,
@@ -1293,7 +1294,7 @@ mod tests {
         let old = signed_request(
             &key,
             &SignOptions {
-                created: Some(Utc::now().timestamp() - 10_000),
+                created: Some(crate::clock::now_unix() - 10_000),
                 ..Default::default()
             },
         );
@@ -1377,8 +1378,8 @@ mod tests {
                 Component::keyed("signature-agent", "b"),
             ],
             &[
-                Param::Created(Utc::now().timestamp()),
-                Param::Expires(Utc::now().timestamp() + 60),
+                Param::Created(crate::clock::now_unix()),
+                Param::Expires(crate::clock::now_unix() + 60),
                 Param::KeyId(thumbprint(&key.public_key())),
                 Param::Tag(TAG.into()),
             ],

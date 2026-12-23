@@ -60,7 +60,7 @@ pub async fn wba_directory(State(state): State<AppState>, headers: HeaderMap) ->
         &dir.body,
         &host,
         &dir.keys,
-        chrono::Utc::now().timestamp(),
+        agentpin::clock::now_unix(),
         wba::MAX_VALIDITY_SECS,
     ) {
         Ok(h) => h,
@@ -196,7 +196,7 @@ mod tests {
             &body,
             &headers,
             "test.com",
-            chrono::Utc::now().timestamp(),
+            agentpin::clock::now_unix(),
             60,
         )
         .unwrap();
