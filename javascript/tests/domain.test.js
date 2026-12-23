@@ -13,8 +13,15 @@ describe('normalizeDomain', () => {
         assert.strictEqual(normalizeDomain('Example.Com.'), 'example.com');
         assert.strictEqual(normalizeDomain('bücher.example'), 'xn--bcher-kva.example');
         assert.strictEqual(normalizeDomain('XN--BCHER-KVA.example'), 'xn--bcher-kva.example');
-        assert.strictEqual(normalizeDomain('localhost'), 'localhost');
         assert.strictEqual(normalizeDomain('a-b.c1.example'), 'a-b.c1.example');
+    });
+
+    test('rejects single-label names unless explicitly allowed', () => {
+        for (const name of ['localhost', 'LOCALHOST.', 'intranet', 'metadata']) {
+            assert.throws(() => normalizeDomain(name), /single-label names are not allowed/, name);
+        }
+        assert.strictEqual(normalizeDomain('localhost', { allowSingleLabel: true }), 'localhost');
+        assert.strictEqual(normalizeDomain('example.com', { allowSingleLabel: true }), 'example.com');
     });
 
     test('rejects anything that is not a bare hostname', () => {

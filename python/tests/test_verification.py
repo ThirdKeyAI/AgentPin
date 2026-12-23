@@ -189,6 +189,14 @@ class TestVerifyCredentialOffline:
             priv2, "test-2026-02", "example.com", "urn:agentpin:example.com:agent",
             "verifier.com", [Capability("read:data")], None, None, 3600,
         )
+        # Default: an unpinned key is a mismatch even next to a pinned one.
+        r_default = verify_credential_offline(
+            jwt2, f["discovery"], f["revocation"], f["pin_store"], "verifier.com", f["config"]
+        )
+        assert not r_default.valid
+        assert r_default.error_code == ErrorCode.KEY_PIN_MISMATCH
+        assert len(f["pin_store"].get_domain("example.com")["pinned_keys"]) == 1
+        f["config"].allow_unsigned_rotation = True
         r2 = verify_credential_offline(
             jwt2, f["discovery"], f["revocation"], f["pin_store"], "verifier.com", f["config"]
         )

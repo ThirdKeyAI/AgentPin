@@ -6,6 +6,9 @@ on:
   pull_request:
     paths: ['python/**', '.github/workflows/python.yml']
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

@@ -130,6 +130,39 @@ export function buildAndSignAgentCard(url, declaration, privateKeyPem, kid, agen
 }
 
 /**
+ * Schema pass over a signed AgentCard: the types of every field the
+ * resolvers read. Throws `AgentPinError(DISCOVERY_INVALID)`.
+ * @param {*} card
+ */
+export function validateAgentCard(card) {
+    const bad = (message) => new AgentPinError(ErrorCode.DISCOVERY_INVALID, `Invalid AgentCard: ${message}`);
+    const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+    const present = (v) => v !== undefined && v !== null;
+    if (!isObject(card)) throw bad('not an object');
+    if (typeof card.name !== 'string' || card.name.length === 0) throw bad('name must be a non-empty string');
+    for (const field of ['description', 'version', 'url']) {
+        if (present(card[field]) && typeof card[field] !== 'string') throw bad(`${field} must be a string`);
+    }
+    if (present(card.skills)) {
+        if (!Array.isArray(card.skills) || !card.skills.every((s) => isObject(s) && typeof s.id === 'string')) {
+            throw bad('skills must be an array of objects with a string id');
+        }
+    }
+    if (present(card.capabilities)) {
+        if (!isObject(card.capabilities)) throw bad('capabilities must be an object');
+        const allowed = card.capabilities.allowed_domains;
+        if (present(allowed) && !(Array.isArray(allowed) && allowed.every((d) => typeof d === 'string'))) {
+            throw bad('capabilities.allowed_domains must be an array of strings');
+        }
+    }
+    const ext = card.agentpin;
+    if (!isObject(ext)) throw bad('agentpin extension must be an object');
+    if (typeof ext.agentpin_endpoint !== 'string') throw bad('agentpin.agentpin_endpoint must be a string');
+    if (!isObject(ext.public_key_jwk)) throw bad('agentpin.public_key_jwk must be an object');
+    if (typeof ext.signature !== 'string') throw bad('agentpin.signature must be a string');
+}
+
+/**
  * Verify the `agentpin` extension on an A2A AgentCard.
  *
  * Returns nothing on success; throws `AgentPinError(DISCOVERY_INVALID)` on
@@ -150,9 +183,15 @@ export function verifyAgentpinExtension(card) {
             'AgentCard has no agentpin extension'
         );
     }
-    const input = agentCardSigningInput(card);
-    const publicKeyPem = jwkToPem(ext.public_key_jwk);
-    const ok = verifySignature(publicKeyPem, input, ext.signature);
+    validateAgentCard(card);
+    let ok;
+    try {
+        const input = agentCardSigningInput(card);
+        const publicKeyPem = jwkToPem(ext.public_key_jwk);
+        ok = verifySignature(publicKeyPem, input, ext.signature);
+    } catch (e) {
+        throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, `AgentCard extension key or signature is malformed: ${(e && e.message) || e}`);
+    }
     if (!ok) {
         throw new AgentPinError(
             ErrorCode.DISCOVERY_INVALID,

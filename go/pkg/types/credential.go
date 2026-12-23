@@ -29,9 +29,12 @@ type JWTHeader struct {
 
 // JWTPayload is the AgentPin credential JWT body.
 type JWTPayload struct {
-	Iss             string                  `json:"iss"`
-	Sub             string                  `json:"sub"`
-	Aud             string                  `json:"aud,omitempty"`
+	Iss string `json:"iss"`
+	Sub string `json:"sub"`
+	Aud string `json:"aud,omitempty"`
+	// AudPresent is set by the JWT decoder when the payload carries an aud
+	// claim, so that `"aud": ""` is distinguishable from an absent claim.
+	AudPresent      bool                    `json:"-"`
 	Iat             int64                   `json:"iat"`
 	Exp             int64                   `json:"exp"`
 	Nbf             *int64                  `json:"nbf,omitempty"`

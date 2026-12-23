@@ -10,13 +10,16 @@ pub const METADATA_KEY: &str = "agentpin-credential";
 
 /// Extract the JWT from a gRPC metadata value.
 ///
-/// Validates that the value is non-empty and returns it as the JWT string.
+/// Validates that the value is non-empty and no longer than
+/// [`MAX_CREDENTIAL_LEN`](super::MAX_CREDENTIAL_LEN), and returns it as the
+/// JWT string.
 pub fn extract_credential(metadata_value: &str) -> Result<String, Error> {
     if metadata_value.is_empty() {
         return Err(Error::Transport(
             "Empty gRPC metadata value for agentpin-credential".into(),
         ));
     }
+    super::check_credential_len(metadata_value)?;
 
     Ok(metadata_value.to_string())
 }
@@ -55,5 +58,13 @@ mod tests {
         let value = format_metadata_value(jwt);
         let extracted = extract_credential(&value).unwrap();
         assert_eq!(extracted, jwt);
+    }
+
+    #[test]
+    fn test_extract_rejects_oversized_credential() {
+        let at_cap = "a".repeat(super::super::MAX_CREDENTIAL_LEN);
+        assert!(extract_credential(&at_cap).is_ok());
+        let over = "a".repeat(super::super::MAX_CREDENTIAL_LEN + 1);
+        assert!(extract_credential(&over).is_err());
     }
 }

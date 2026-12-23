@@ -108,7 +108,7 @@ describe('LocalAgentCardStore', () => {
         assert.equal(card.name, 'Tester');
     });
 
-    it('resolveRevocation returns null', () => {
+    it('resolveRevocation returns null without an authoritative source', () => {
         const store = new LocalAgentCardStore({ unanchored: true });
         store.register(signedCard());
         const doc = store.resolveDiscovery('example.com');

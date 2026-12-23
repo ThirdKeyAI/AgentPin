@@ -147,7 +147,7 @@ agentpin issue ... --wba-jkt <keyid>   # bind the credential to the WBA key (cnf
 | `bundle.NewTrustBundle`                                 | `types::bundle::TrustBundle::new`              | Offline trust-bundle builder         |
 | `resolver.{WellKnown,LocalFile,TrustBundle,Chain}Resolver` | `resolver::*`                              | Pluggable discovery resolution       |
 | `a2a.BuildAndSignAgentCard` / `VerifyAgentpinExtension` | `a2a::A2aAgentCardBuilder` / `verify_agentpin_extension` | (v0.3) Sign + verify A2A AgentCards |
-| `dns.ParseTxtRecord` / `VerifyDnsMatch` / `LookupTxt`   | `dns::parse_txt_record` / `verify_dns_match` / `fetch_dns_txt` | (v0.3) DNS TXT cross-verification |
+| `dns.ParseTxtRecord` / `VerifyDnsMatch` / `VerifyDnsSigningKey` / `LookupTxt` | `dns::parse_txt_record` / `verify_dns_match` / `verify_dns_signing_key` / `fetch_dns_txt` | (v0.3) DNS TXT cross-verification |
 | `resolver.LocalAgentCardStore`                          | `resolver_local::LocalAgentCardStore`          | (v0.3) Push-registered AgentCard store |
 | `resolver.A2aAgentCardResolver`                         | `resolver_a2a::A2aAgentCardResolver`           | (v0.3) `.well-known/agent-card.json` fetcher |
 | `types.AllowedDomainsHelper`                            | `types::discovery::AllowedDomains`             | (v0.3) Cross-protocol allow-list helpers |
@@ -169,17 +169,44 @@ agentpin issue ... --wba-jkt <keyid>   # bind the credential to the WBA key (cnf
   Python, and Go SDKs. This is asserted by cross-language interop tests in
   `pkg/verification/cross_language_test.go`.
 - **TOFU key pinning.** Verification fail-closes on key change unless the
-  caller explicitly trusts the rotation via `KeyPinStore.AddKey`.
+  caller explicitly trusts the rotation via `KeyPinStore.AddKey`. A new key
+  is a `KEY_PIN_MISMATCH` even when the discovery document still lists a
+  pinned key: the document is unsigned, so that proves nothing. Set
+  `VerifierConfig.AllowUnsignedRotation` (CLI: `agentpin verify
+  --allow-unsigned-rotation`) to accept such rotations, only when you trust
+  how the document is delivered.
+- **Key-bound credentials.** `VerifyCredentialOffline` and
+  `VerifyCredentialWithResolver` do not check possession of a `cnf.jkt`
+  key; a key-bound credential is only proven by `wba.VerifyBoundRequest`.
+- **Public addresses only.** Discovery, revocation, AgentCard and key
+  directory fetches refuse hosts that resolve to loopback, private or
+  link-local addresses, and single-label names such as `localhost` are not
+  valid domains (`domain.NormalizeWithOptions` allows them for tests). A
+  client with its own `Transport` opts out for the first three;
+  `DirectoryFetchOptions.AllowNonPublic` / `AllowInsecureHTTP` for
+  directories. The zero `DirectoryFetchOptions{}` is the hardened default.
+- **Strict token parsing.** Duplicate members, members that differ from a
+  known claim only by case, padded or non-canonical base64url and a
+  `delegation_chain` longer than 3 are rejected at parse time.
 - **Fail-closed revocation.** When a resolver returns an error fetching a
   revocation document, verification rejects the credential rather than
-  proceeding without revocation data.
+  proceeding without revocation data. `A2aAgentCardResolver` and a
+  resolver-anchored `LocalAgentCardStore` return the issuer's revocation
+  document and take key expiry and agent status from its authoritative
+  discovery document; thumbprint-anchored and unanchored stores have no
+  such source and should be paired with another resolver in a
+  `ChainResolver`.
 - **(v0.3) AgentCard canonicalisation.** The `a2a.BuildAndSignAgentCard` /
   `a2a.VerifyAgentpinExtension` pair uses sorted-key compact JSON with the
   `agentpin` field cleared as the signing input — byte-identical to the
   other three SDKs. AgentCards signed in any SDK verify in Go.
 - **(v0.3) DNS TXT fail-closed.** When a `_agentpin.{domain}` TXT record is
   present, `dns.VerifyDnsMatch` rejects mismatches with `DISCOVERY_INVALID`.
-  Absent records are inert.
+  A match anchors only the matching key: use `dns.VerifyDnsSigningKey` to
+  require that a credential's signing `kid` is that key (the discovery
+  document is unsigned, so another key can be appended to it). An absent
+  record (`LookupTxt` returns `nil, nil`) means the check did not run, not
+  that it passed.
 
 ## v0.3 quick reference
 
@@ -206,7 +233,8 @@ doc, _ = r.ResolveDiscovery("example.com")
 
 // DNS TXT cross-verification
 record, _ := dns.ParseTxtRecord("v=agentpin1; kid=example-2026-05; fp=sha256:abcd...")
-_ = dns.VerifyDnsMatch(&doc, record)
+_ = dns.VerifyDnsMatch(&doc, record)                    // some key matches
+_ = dns.VerifyDnsSigningKey(&doc, record, credentialKid) // the signing key is the anchored one
 ```
 
 See [docs/a2a-agentcards.md](https://github.com/ThirdKeyAI/AgentPin/blob/main/docs/a2a-agentcards.md) for the full guide.

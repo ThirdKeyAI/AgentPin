@@ -45,6 +45,9 @@ function wbaErr(message) {
     return new AgentPinError(ErrorCode.HTTP_SIGNATURE_INVALID, message);
 }
 
+/** Extra seconds a verified signature's nonce is remembered past its expiry-plus-skew window. */
+export const NONCE_TTL_MARGIN_SECS = 2;
+
 const nowSecs = () => Math.floor(Date.now() / 1000);
 
 // ---------------------------------------------------------------------------
@@ -501,7 +504,8 @@ async function checkNonce(c, opts, now) {
     const nonce = c.sig.params.nonce;
     if (nonce === null) return 'signature has no nonce and replay protection is on';
     // Keep the nonce until the signature can no longer pass the expiry check.
-    const ttlSecs = Math.max(c.sig.params.expires + opts.clockSkewSecs - now, 1);
+    // The margin covers a store whose clock runs slightly ahead of the check.
+    const ttlSecs = Math.max(c.sig.params.expires + opts.clockSkewSecs - now + NONCE_TTL_MARGIN_SECS, 1);
     let fresh;
     try {
         fresh = await opts.nonceStore.checkAndRecord(`${c.keyid} ${nonce}`, ttlSecs * 1000);

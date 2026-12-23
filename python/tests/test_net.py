@@ -95,7 +95,7 @@ def test_times_out_on_stalled_server_with_generic_error():
     try:
         start = time.monotonic()
         with pytest.raises(AgentPinError) as exc:
-            fetch_json_bounded(url, timeout=0.3)
+            fetch_json_bounded(url, timeout=0.3, public_only=False)
         assert str(exc.value) == f"Failed to fetch {url}"
         assert time.monotonic() - start < 2
     finally:
@@ -118,6 +118,6 @@ def test_real_redirect_is_rejected_by_default_http_get():
     url = f"http://127.0.0.1:{server.server_port}/doc.json"
     try:
         with pytest.raises(AgentPinError, match="Redirect rejected"):
-            fetch_json_bounded(url)
+            fetch_json_bounded(url, public_only=False)
     finally:
         server.shutdown()

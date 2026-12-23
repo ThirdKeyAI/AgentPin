@@ -113,6 +113,19 @@ verifyCredentialOffline(jwt, discovery, revocation, pinStore, audience, config)
 await verifyCredential(jwt, pinStore, audience, config)
 ```
 
+Malformed discovery, revocation and AgentCard documents produce a
+`DISCOVERY_INVALID` result; the verification functions do not throw on them.
+Discovery, revocation and AgentCard fetches refuse hosts that are or resolve
+to non-public addresses (`config.fetch.publicOnly`, default `true`; a custom
+`config.fetch.fetchImpl` replaces the guarded transport), and single-label
+issuer names such as `localhost` are rejected (`normalizeDomain(name,
+{ allowSingleLabel: true })` is the development opt-in). A credential may
+carry at most three `delegation_chain` entries.
+
+A key-bound credential (`cnf.jkt`) is only proven to belong to the presenter
+by `wba.verifyBoundRequest`; `verifyCredential` does not check possession of
+the bound key.
+
 ### Discovery & Revocation
 
 ```javascript
@@ -153,6 +166,10 @@ const result = verifyCredentialWithBundle(
 );
 ```
 
+A bundle whose `expires_at` has passed is rejected. To also require the
+bundle signature, pass the operator key:
+`verifyCredentialWithBundle(credential, bundle, pinStore, audience, config, { publicKeyPem })`.
+
 ### Key Pinning
 
 ```javascript
@@ -164,6 +181,15 @@ store.addKey(domain, jwk);                      // allow key rotation
 const json = store.toJson();                    // persist
 const restored = KeyPinStore.fromJson(json);    // restore
 ```
+
+A signing key that is not pinned for an already-pinned domain is a
+`KEY_PIN_MISMATCH`, even when the discovery document also lists a pinned
+key: pin the new key deliberately with `store.addKey(domain, jwk)`. The
+verifier option `allowUnsignedRotation: true` (also accepted by
+`store.checkAndPinSet(domain, jwk, documentKeys, { allowUnsignedRotation: true })`)
+restores automatic rotation by continuity (`key_pinning.status: 'rotated'`).
+It trusts the unsigned discovery document, so anyone able to serve that
+document can add a key.
 
 ### A2A AgentCards (v0.3.0)
 
@@ -196,22 +222,37 @@ const doc = store.resolveDiscovery('example.com');       // -> derived Discovery
 // Pull-based: fetch + verify over HTTPS
 const resolver = new A2aAgentCardResolver();
 const fetched = await resolver.resolveDiscovery('example.com');
+const revocation = await resolver.resolveRevocation('example.com', fetched);
 ```
+
+`A2aAgentCardResolver` (discovery binding on, the default) and a
+`LocalAgentCardStore` built with `{ resolver }` take the key (with its
+expiry), the revocation endpoint and the agent status from the domain's
+authoritative discovery document, and return its revocation document from
+`resolveRevocation`. Stores anchored on a thumbprint allowlist or created
+with `{ unanchored: true }` have no such source: pair them with a resolver
+that supplies revocation data.
 
 See [docs/a2a-agentcards.md](https://github.com/ThirdKeyAI/AgentPin/blob/main/docs/a2a-agentcards.md) for the full guide.
 
 ### DNS TXT cross-verification (v0.3.0)
 
 ```javascript
-import { parseTxtRecord, verifyDnsMatch, fetchDnsTxt } from 'agentpin';
+import { parseTxtRecord, verifyDnsMatch, verifyDnsSigningKey, fetchDnsTxt } from 'agentpin';
 
 // Parse a TXT value retrieved out-of-band
 const record = parseTxtRecord('v=agentpin1; kid=example-2026-05; fp=sha256:abcd...');
-verifyDnsMatch(discoveryDoc, record);            // throws DISCOVERY_INVALID on mismatch
+verifyDnsMatch(discoveryDoc, record);            // returns matching kids; throws DISCOVERY_INVALID on mismatch
+// A match anchors only the matching key. Before trusting a credential on
+// the strength of the record, require that its signing key is that key:
+verifyDnsSigningKey(discoveryDoc, record, credentialKid);
 
 // Or look it up live via Node's built-in dns/promises
 const fetched = await fetchDnsTxt('example.com'); // null when no record exists
 ```
+
+`null` from `fetchDnsTxt` means the cross-check did not run, not that it
+passed.
 
 ### AllowedDomains (v0.3.0)
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ThirdKeyAi/agentpin/go/pkg/a2a"
+	"github.com/ThirdKeyAi/agentpin/go/pkg/discovery"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/domain"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/jwk"
 	"github.com/ThirdKeyAi/agentpin/go/pkg/types"
@@ -122,11 +123,8 @@ func (s *LocalAgentCardStore) checkAnchor(card *types.A2aAgentCard, domainName s
 		if err != nil {
 			return err
 		}
-		if !CardKeyPublishedIn(doc, card) {
-			return types.NewVerificationError(types.ErrDiscoveryInvalid,
-				fmt.Sprintf("AgentCard key %s is not published in the discovery document for '%s'", tp, domainName))
-		}
-		return nil
+		_, err = DeriveBoundDiscoveryFromCard(card, doc)
+		return err
 	default:
 		if trusted[tp] {
 			return nil
@@ -149,6 +147,55 @@ func CardKeyPublishedIn(doc *types.DiscoveryDocument, card *types.A2aAgentCard) 
 		}
 	}
 	return false
+}
+
+// cardKeyClockSkewSecs is the tolerance applied to the authoritative key's
+// exp when a card is bound to its discovery document.
+const cardKeyClockSkewSecs = 60
+
+// DeriveBoundDiscoveryFromCard is DeriveDiscoveryFromCard for a card whose
+// domain's authoritative discovery document is available (spec §4.10.4
+// step 5). The card key must be published in authoritative.PublicKeys by
+// thumbprint and that published key must be usable (not expired, a
+// signature key). The derived document then carries what only the
+// authoritative document knows:
+//
+//   - PublicKeys is the matched authoritative JWK, so its kid and exp apply;
+//   - RevocationEndpoint is the authoritative one;
+//   - the agent's Status is that of the authoritative agent with the same
+//     agent_id when it is declared there (a suspended or revoked agent stays
+//     so on the AgentCard path), otherwise active.
+func DeriveBoundDiscoveryFromCard(card *types.A2aAgentCard, authoritative *types.DiscoveryDocument) (types.DiscoveryDocument, error) {
+	doc, err := DeriveDiscoveryFromCard(card)
+	if err != nil {
+		return types.DiscoveryDocument{}, err
+	}
+	if authoritative == nil {
+		return types.DiscoveryDocument{}, types.NewVerificationError(types.ErrDiscoveryInvalid,
+			"no authoritative discovery document for AgentCard")
+	}
+	tp := a2a.ExtensionKeyThumbprint(card.Agentpin)
+	var key *types.JWK
+	for i := range authoritative.PublicKeys {
+		if jwk.JWKThumbprint(&authoritative.PublicKeys[i]) == tp {
+			key = &authoritative.PublicKeys[i]
+			break
+		}
+	}
+	if key == nil {
+		return types.DiscoveryDocument{}, types.NewVerificationError(types.ErrDiscoveryInvalid,
+			fmt.Sprintf("AgentCard key %s is not published in the discovery document for '%s'", tp, doc.Entity))
+	}
+	if err := discovery.CheckKeyUsable(key, time.Now().Unix(), cardKeyClockSkewSecs); err != nil {
+		return types.DiscoveryDocument{}, types.NewVerificationError(types.ErrDiscoveryInvalid,
+			fmt.Sprintf("AgentCard key for '%s' is not usable: %v", doc.Entity, err))
+	}
+	doc.PublicKeys = []types.JWK{*key}
+	doc.RevocationEndpoint = authoritative.RevocationEndpoint
+	if agent := discovery.FindAgentByID(authoritative, doc.Agents[0].AgentID); agent != nil {
+		doc.Agents[0].Status = agent.Status
+	}
+	return doc, nil
 }
 
 // Register verifies the extension signature on card, requires the trust
@@ -220,9 +267,19 @@ func (s *LocalAgentCardStore) ResolveCard(domainName string) (types.A2aAgentCard
 // ResolveDiscovery returns the derived DiscoveryDocument for domain. Returns
 // a typed VerificationError(ErrDiscoveryInvalid) when the domain isn't
 // registered.
+//
+// A resolver-anchored store re-resolves the authoritative discovery
+// document on every call, so a card key that has since expired or been
+// withdrawn, and an agent that has since been suspended or revoked, are
+// seen (see DeriveBoundDiscoveryFromCard). Thumbprint-anchored and
+// unanchored stores have no authoritative source: the document derived at
+// registration is returned, with the agent reported active.
 func (s *LocalAgentCardStore) ResolveDiscovery(domainName string) (*types.DiscoveryDocument, error) {
+	key := storeKey(domainName)
 	s.mu.RLock()
-	doc, ok := s.docs[storeKey(domainName)]
+	doc, ok := s.docs[key]
+	card := s.cards[key]
+	anchor := s.resolver
 	s.mu.RUnlock()
 	if !ok {
 		return nil, types.NewVerificationError(
@@ -230,15 +287,43 @@ func (s *LocalAgentCardStore) ResolveDiscovery(domainName string) (*types.Discov
 			fmt.Sprintf("Domain '%s' not in LocalAgentCardStore", domainName),
 		)
 	}
+	if anchor != nil {
+		authoritative, err := anchor.ResolveDiscovery(key)
+		if err != nil {
+			return nil, err
+		}
+		bound, err := DeriveBoundDiscoveryFromCard(&card, authoritative)
+		if err != nil {
+			return nil, err
+		}
+		return &bound, nil
+	}
 	cp := doc
 	return &cp, nil
 }
 
-// ResolveRevocation always returns (nil, nil) — the store carries no
-// revocation data. Pair with another resolver via ChainResolver if revocation
-// is required.
-func (s *LocalAgentCardStore) ResolveRevocation(_ string, _ *types.DiscoveryDocument) (*types.RevocationDocument, error) {
-	return nil, nil
+// ResolveRevocation returns the revocation data of a registered domain.
+//
+// A resolver-anchored store delegates to its anchor resolver, using the
+// authoritative discovery document (and so its revocation_endpoint).
+// Thumbprint-anchored and unanchored stores carry no revocation data and
+// return (nil, nil): pair them with another resolver via ChainResolver when
+// revocation is required. Domains that are not registered also return
+// (nil, nil).
+func (s *LocalAgentCardStore) ResolveRevocation(domainName string, _ *types.DiscoveryDocument) (*types.RevocationDocument, error) {
+	key := storeKey(domainName)
+	s.mu.RLock()
+	_, ok := s.cards[key]
+	anchor := s.resolver
+	s.mu.RUnlock()
+	if !ok || anchor == nil {
+		return nil, nil
+	}
+	authoritative, err := anchor.ResolveDiscovery(key)
+	if err != nil {
+		return nil, err
+	}
+	return anchor.ResolveRevocation(key, authoritative)
 }
 
 // Remove drops a registered AgentCard. Returns true when one was removed.

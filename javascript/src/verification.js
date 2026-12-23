@@ -45,6 +45,14 @@ export function defaultVerifierConfig() {
          * admin:* is rejected regardless of this setting (spec §10.3).
          */
         strictCapabilities: true,
+        /**
+         * When false (default), a signing key that is not pinned for an
+         * already-pinned domain is a KEY_PIN_MISMATCH, even if the discovery
+         * document also lists a pinned key. Set to true to accept such a key
+         * as a rotation ("rotated"): this trusts the unsigned discovery
+         * document, so anyone able to serve it can add a key (spec §7.3).
+         */
+        allowUnsignedRotation: false,
     };
 }
 
@@ -219,6 +227,20 @@ function parseFailure(e) {
  * @returns {object} VerificationResult
  */
 export function verifyCredentialOffline(credentialJwt, discovery, revocation, pinStore, audience, config, chainResolver = null) {
+    // Documents are untrusted input: anything the schema pass did not
+    // anticipate becomes a DISCOVERY_INVALID result, never an exception.
+    try {
+        return verifyCredentialCore(credentialJwt, discovery, revocation, pinStore, audience, config, chainResolver);
+    } catch (e) {
+        return unexpectedFailure(e);
+    }
+}
+
+function unexpectedFailure(e) {
+    return failureResult(ErrorCode.DISCOVERY_INVALID, `Malformed document: ${(e && e.message) || e}`);
+}
+
+function verifyCredentialCore(credentialJwt, discovery, revocation, pinStore, audience, config, chainResolver) {
     config = { ...defaultVerifierConfig(), ...(config || {}) };
 
     // Step 1: Parse JWT (validates alg == ES256 and typ == agentpin-credential+jwt,
@@ -304,7 +326,7 @@ export function verifyCredentialOffline(credentialJwt, discovery, revocation, pi
 
     // Step 6: Check revocation. The document must belong to this issuer and,
     // when signed, verify under a discovery key (design issue 3).
-    if (revocation) {
+    if (revocation !== null && revocation !== undefined) {
         try {
             verifyRevocationDocument(revocation, discovery);
         } catch (e) {
@@ -350,6 +372,9 @@ export function verifyCredentialOffline(credentialJwt, discovery, revocation, pi
     // Step 8: Validate capabilities. admin MUST NOT be granted via wildcard
     // (spec §10.3); under strictCapabilities every capability on both sides
     // must satisfy the taxonomy (AP-21).
+    if (agent.capabilities !== undefined && agent.capabilities !== null && !Array.isArray(agent.capabilities)) {
+        return failureResult(ErrorCode.DISCOVERY_INVALID, `Agent '${payload.sub}' capabilities must be an array`);
+    }
     const adminWildcard = payload.capabilities.find(isAdminWildcard);
     if (adminWildcard !== undefined) {
         return failureResult(ErrorCode.CAPABILITY_EXCEEDED, `Capability '${adminWildcard}' is not allowed: admin must be explicitly scoped`);
@@ -410,10 +435,11 @@ export function verifyCredentialOffline(credentialJwt, discovery, revocation, pi
     }
 
     // Step 11: TOFU key pinning. The whole validated key set is pinned on
-    // first use and a rotated key is accepted when the document still carries
-    // an already-pinned key (spec §7.2/§7.3).
+    // first use. A key that is not pinned for a known domain is a mismatch
+    // unless the verifier opted in to rotation by continuity (spec §7.3).
     try {
-        const pinResult = checkPinningSet(pinStore, issuer, jwk, discovery.public_keys || []);
+        const pinResult = checkPinningSet(pinStore, issuer, jwk, discovery.public_keys || [],
+            { allowUnsignedRotation: config.allowUnsignedRotation === true });
         if (pinResult === PinningResult.FIRST_USE) {
             result.key_pinning = {
                 status: 'first_use',
@@ -440,8 +466,9 @@ export function verifyCredentialOffline(credentialJwt, discovery, revocation, pi
         );
     }
 
-    // Step 12: Check audience
-    if (audience && payload.aud) {
+    // Step 12: Check audience. A present `aud` claim, including the empty
+    // string, must be "*" or equal the verifier's audience.
+    if (audience !== null && audience !== undefined && payload.aud !== undefined && payload.aud !== null) {
         if (payload.aud !== '*' && payload.aud !== audience) {
             return failureResult(
                 ErrorCode.AUDIENCE_MISMATCH,
@@ -454,7 +481,29 @@ export function verifyCredentialOffline(credentialJwt, discovery, revocation, pi
 }
 
 /**
+ * `true` when the credential's signature verifies under the key its header
+ * names in `discovery`. Used to gate attester fetches; failures are reported
+ * by the full verification that follows.
+ */
+function credentialSignatureVerifies(credentialJwt, discovery, issuer) {
+    try {
+        const { header } = decodeJwtUnverified(credentialJwt);
+        validateDiscoveryDocument(discovery, issuer);
+        const jwk = findKeyByKid(discovery, header.kid);
+        if (!jwk) return false;
+        verifyJwt(credentialJwt, jwkToPem(jwk));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Online verification that fetches discovery/revocation documents.
+ *
+ * A key-bound credential (`cnf.jkt`, spec §18) is only proven to belong to
+ * the presenter by `verifyBoundRequest`; this function validates the
+ * credential itself and does not check possession of the bound key.
  * @param {string} credentialJwt
  * @param {import('./pinning.js').KeyPinStore} pinStore
  * @param {string|null} audience
@@ -462,6 +511,14 @@ export function verifyCredentialOffline(credentialJwt, discovery, revocation, pi
  * @returns {Promise<object>}
  */
 export async function verifyCredential(credentialJwt, pinStore, audience, config) {
+    try {
+        return await verifyCredentialOnline(credentialJwt, pinStore, audience, config);
+    } catch (e) {
+        return unexpectedFailure(e);
+    }
+}
+
+async function verifyCredentialOnline(credentialJwt, pinStore, audience, config) {
     config = { ...defaultVerifierConfig(), ...(config || {}) };
 
     // Parse JWT to extract issuer domain
@@ -518,9 +575,14 @@ export async function verifyCredential(credentialJwt, pinStore, audience, config
     }
 
     // Pre-resolve the discovery documents of every delegation attester so
-    // the chain can be verified by the synchronous core (AP-2).
+    // the chain can be verified by the synchronous core (AP-2). Attester
+    // domains come from the credential, so nothing is fetched for them until
+    // the credential signature has verified under the issuer's key; a
+    // credential that fails that check is rejected by the core below before
+    // it reaches the chain.
     const chainDocs = new Map();
-    for (const att of payload.delegation_chain || []) {
+    const chain = credentialSignatureVerifies(credentialJwt, discovery, issuer) ? (payload.delegation_chain || []) : [];
+    for (const att of chain) {
         let domain;
         try {
             domain = normalizeDomain(att.domain);

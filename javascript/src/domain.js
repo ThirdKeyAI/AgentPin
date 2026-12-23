@@ -46,11 +46,18 @@ function validateAsciiHostname(host) {
  * literals, empty or over-long labels, leading/trailing hyphens). The result
  * is safe as a pin-store key and URL host.
  *
+ * Single-label names (`localhost`, `intranet`) are rejected by default: they
+ * are never public identities and usually resolve inside the verifier's own
+ * network. `allowSingleLabel` is an explicit opt-in for development and
+ * tests; the SDK's own verifiers and resolvers never set it.
+ *
  * @param {string} input
+ * @param {object} [opts]
+ * @param {boolean} [opts.allowSingleLabel=false]
  * @returns {string}
  * @throws {AgentPinError} DISCOVERY_INVALID
  */
-export function normalizeDomain(input) {
+export function normalizeDomain(input, opts = {}) {
     if (typeof input !== 'string' || input.length === 0) throw invalid('empty');
     // eslint-disable-next-line no-control-regex
     if (/[\s\u0000-\u001f\u007f]/.test(input)) throw invalid('contains whitespace or control characters');
@@ -72,6 +79,9 @@ export function normalizeDomain(input) {
         throw invalid('not a bare hostname');
     }
     validateAsciiHostname(host);
+    if (!(opts && opts.allowSingleLabel === true) && !host.includes('.')) {
+        throw invalid('single-label names are not allowed');
+    }
     return host;
 }
 

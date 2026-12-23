@@ -63,17 +63,29 @@ async function readBounded(response, url, maxBytes) {
  * Rejects redirects, non-success statuses, non-JSON content types and
  * bodies larger than `maxBytes`.
  *
+ * By default (`publicOnly: true`, no `fetchImpl`) the request goes through
+ * the same public-only transport as `fetchBounded`: hosts that are or
+ * resolve to loopback, private, link-local or other non-public addresses
+ * are refused, so a discovery, revocation or AgentCard URL derived from an
+ * attacker-chosen `iss` cannot reach the verifier's internal network. A
+ * caller-supplied `fetchImpl` replaces that transport and is responsible
+ * for its own egress policy; `publicOnly: false` (tests, development) uses
+ * `globalThis.fetch` unguarded.
+ *
  * @param {string} url
  * @param {object} [opts]
- * @param {Function} [opts.fetchImpl] - fetch implementation (default globalThis.fetch)
+ * @param {Function} [opts.fetchImpl] - fetch implementation (default: the public-only transport)
+ * @param {boolean} [opts.publicOnly=true]
  * @param {number} [opts.timeoutMs]
  * @param {number} [opts.maxBytes]
  * @returns {Promise<any|null>}
  */
 export async function fetchJsonBounded(url, opts = {}) {
-    const fetchImpl = opts.fetchImpl || globalThis.fetch;
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    const publicOnly = opts.publicOnly ?? true;
+    const fetchImpl = opts.fetchImpl
+        || (publicOnly ? (u) => publicOnlyFetch(u, timeoutMs, maxBytes) : globalThis.fetch);
     if (!fetchImpl) {
         throw fail('No fetch implementation available');
     }
@@ -87,8 +99,10 @@ export async function fetchJsonBounded(url, opts = {}) {
             headers: { Accept: 'application/json' },
             signal: controller ? controller.signal : undefined,
         });
-    } catch {
+    } catch (e) {
         if (timer) clearTimeout(timer);
+        // The public-only transport already produces generic errors.
+        if (!opts.fetchImpl && publicOnly && e instanceof AgentPinError) throw e;
         throw fail(`Failed to fetch ${url}`);
     }
 
@@ -220,6 +234,13 @@ function publicOnlyLookup(hostname, options, callback) {
         if (options.all) return callback(null, ok);
         return callback(null, ok[0].address, ok[0].family);
     });
+}
+
+/** fetch-shaped adapter over `fetchBounded` with the public-only guard on. */
+async function publicOnlyFetch(url, timeoutMs, maxBytes) {
+    const r = await fetchBounded(url, { accept: 'application/json', timeoutMs, maxBytes, publicOnly: true });
+    const noBody = r.status === 204 || r.status === 205 || r.status === 304;
+    return new Response(noBody ? null : r.body, { status: r.status, headers: r.headers });
 }
 
 /**

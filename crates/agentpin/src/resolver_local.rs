@@ -135,41 +135,69 @@ impl LocalAgentCardStore {
         }
     }
 
-    /// Check the trust anchor for `card` registered under `domain`.
-    fn check_anchor(&self, card: &A2aAgentCard, domain: &str) -> Result<(), Error> {
+    /// Check the trust anchor for `card` registered under `domain`. For a
+    /// resolver-anchored store, returns the authoritative discovery document
+    /// the card was checked against.
+    fn check_anchor(
+        &self,
+        card: &A2aAgentCard,
+        domain: &str,
+    ) -> Result<Option<DiscoveryDocument>, Error> {
         let ext = card
             .agentpin
             .as_ref()
             .ok_or_else(|| Error::Discovery("AgentCard has no agentpin extension".to_string()))?;
         let thumbprint = extension_key_thumbprint(ext);
+        let resolver = {
+            let anchor = self.anchor.lock().map_err(|e| {
+                Error::Discovery(format!("LocalAgentCardStore mutex poisoned: {e}"))
+            })?;
+            match &*anchor {
+                TrustAnchor::Unanchored => return Ok(None),
+                TrustAnchor::Thumbprints(set) => {
+                    return if set.contains(&thumbprint) {
+                        Ok(None)
+                    } else {
+                        Err(Error::Discovery(format!(
+                            "AgentCard key {} is not a trusted thumbprint for domain '{}'",
+                            thumbprint, domain
+                        )))
+                    };
+                }
+                TrustAnchor::Resolver(resolver) => Arc::clone(resolver),
+            }
+        };
+        let doc = resolver.resolve_discovery(domain)?;
+        if card_key_published_in(&doc, card) {
+            Ok(Some(doc))
+        } else {
+            Err(Error::Discovery(format!(
+                "AgentCard key {} is not published in the discovery document for '{}'",
+                thumbprint, domain
+            )))
+        }
+    }
+
+    /// The anchor resolver, for resolver-anchored stores.
+    fn anchor_resolver(&self) -> Result<Option<Arc<dyn DiscoveryResolver>>, Error> {
         let anchor = self
             .anchor
             .lock()
             .map_err(|e| Error::Discovery(format!("LocalAgentCardStore mutex poisoned: {e}")))?;
-        match &*anchor {
-            TrustAnchor::Unanchored => Ok(()),
-            TrustAnchor::Thumbprints(set) => {
-                if set.contains(&thumbprint) {
-                    Ok(())
-                } else {
-                    Err(Error::Discovery(format!(
-                        "AgentCard key {} is not a trusted thumbprint for domain '{}'",
-                        thumbprint, domain
-                    )))
-                }
-            }
-            TrustAnchor::Resolver(resolver) => {
-                let doc = resolver.resolve_discovery(domain)?;
-                if card_key_published_in(&doc, card) {
-                    Ok(())
-                } else {
-                    Err(Error::Discovery(format!(
-                        "AgentCard key {} is not published in the discovery document for '{}'",
-                        thumbprint, domain
-                    )))
-                }
-            }
-        }
+        Ok(match &*anchor {
+            TrustAnchor::Resolver(resolver) => Some(Arc::clone(resolver)),
+            _ => None,
+        })
+    }
+
+    fn stored(&self, domain: &str) -> Result<Option<(A2aAgentCard, DiscoveryDocument)>, Error> {
+        let map = self
+            .inner
+            .lock()
+            .map_err(|e| Error::Discovery(format!("LocalAgentCardStore mutex poisoned: {e}")))?;
+        Ok(map
+            .get(&store_key(domain))
+            .map(|s| (s.card.clone(), s.discovery.clone())))
     }
 
     /// Register an AgentCard for the domain implied by its agentpin endpoint.
@@ -184,8 +212,10 @@ impl LocalAgentCardStore {
     pub fn register(&self, card: A2aAgentCard) -> Result<(), Error> {
         verify_agentpin_extension(&card)?;
         let domain = card_endpoint_host(&card)?;
-        self.check_anchor(&card, &domain)?;
-        let discovery = derive_discovery_from_card(&card)?;
+        let discovery = match self.check_anchor(&card, &domain)? {
+            Some(authoritative) => derive_bound_discovery(&card, &authoritative)?,
+            None => derive_discovery_from_card(&card)?,
+        };
         let stored = StoredCard {
             card: card.clone(),
             discovery,
@@ -266,26 +296,47 @@ impl Default for LocalAgentCardStore {
 }
 
 impl DiscoveryResolver for LocalAgentCardStore {
+    /// Return the discovery document derived from the registered card.
+    ///
+    /// A resolver-anchored store resolves the domain's authoritative
+    /// discovery document again on every call, so a card key that has since
+    /// been removed or has expired, and an agent that has since been
+    /// suspended, are seen here and not only at registration. Thumbprint and
+    /// unanchored stores have no authoritative source: their documents
+    /// always report the agent as active and carry no revocation endpoint,
+    /// so pair them with a [`crate::resolver::ChainResolver`] entry that
+    /// supplies revocation data.
     fn resolve_discovery(&self, domain: &str) -> Result<DiscoveryDocument, Error> {
-        let map = self
-            .inner
-            .lock()
-            .map_err(|e| Error::Discovery(format!("LocalAgentCardStore mutex poisoned: {e}")))?;
-        map.get(&store_key(domain))
-            .map(|s| s.discovery.clone())
-            .ok_or_else(|| {
-                Error::Discovery(format!("Domain '{}' not in LocalAgentCardStore", domain))
-            })
+        let (card, discovery) = self.stored(domain)?.ok_or_else(|| {
+            Error::Discovery(format!("Domain '{}' not in LocalAgentCardStore", domain))
+        })?;
+        match self.check_anchor(&card, &store_key(domain))? {
+            Some(authoritative) => derive_bound_discovery(&card, &authoritative),
+            None => Ok(discovery),
+        }
     }
 
+    /// Return the revocation document for a registered domain.
+    ///
+    /// A resolver-anchored store asks its anchor resolver, passing the
+    /// authoritative discovery document. Other stores carry no revocation
+    /// data and return `Ok(None)`.
     fn resolve_revocation(
         &self,
-        _domain: &str,
+        domain: &str,
         _discovery: &DiscoveryDocument,
     ) -> Result<Option<RevocationDocument>, Error> {
-        // The store doesn't carry revocation data. Pair with `ChainResolver`
-        // and a HTTP / file resolver for revocation fallback.
-        Ok(None)
+        if self.stored(domain)?.is_none() {
+            return Ok(None);
+        }
+        match self.anchor_resolver()? {
+            Some(resolver) => {
+                let key = store_key(domain);
+                let authoritative = resolver.resolve_discovery(&key)?;
+                resolver.resolve_revocation(&key, &authoritative)
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -321,6 +372,10 @@ fn store_key(domain: &str) -> String {
 /// single [`AgentDeclaration`]. This lets the rest of the AgentPin verification
 /// stack (TOFU pinning, revocation checking, capability validation) run
 /// against AgentCards exactly the way it runs against fetched discovery docs.
+///
+/// The card is the only input, so the agent is reported as active and the
+/// document has no revocation endpoint; use [`derive_bound_discovery`] when
+/// the domain's authoritative discovery document is available.
 pub(crate) fn derive_discovery_from_card(card: &A2aAgentCard) -> Result<DiscoveryDocument, Error> {
     use crate::types::discovery::{AgentDeclaration, AgentStatus, EntityType};
 
@@ -375,9 +430,59 @@ pub(crate) fn derive_discovery_from_card(card: &A2aAgentCard) -> Result<Discover
         a2a_endpoint: Some(extension.agentpin_endpoint.clone()),
         web_bot_auth: None,
         max_delegation_depth: 0,
-        updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        updated_at: crate::clock::now_rfc3339(),
     })
 }
+
+/// Derive a [`DiscoveryDocument`] from a card and the authoritative
+/// discovery document of its domain (spec §4.10.4 step 5).
+///
+/// The card key must be published in `authoritative` by thumbprint and that
+/// published key must be usable (not expired, a signature key). The derived
+/// document then carries the published key (with its `kid` and `exp`), the
+/// authoritative `revocation_endpoint`, and the status the authoritative
+/// document declares for the card's agent, so revocation, key expiry and
+/// agent suspension apply to credentials verified through the card exactly
+/// as they do through the discovery document.
+pub(crate) fn derive_bound_discovery(
+    card: &A2aAgentCard,
+    authoritative: &DiscoveryDocument,
+) -> Result<DiscoveryDocument, Error> {
+    let extension = card
+        .agentpin
+        .as_ref()
+        .ok_or_else(|| Error::Discovery("AgentCard has no agentpin extension".to_string()))?;
+    let thumbprint = extension_key_thumbprint(extension);
+    let published = authoritative
+        .public_keys
+        .iter()
+        .find(|k| jwk_thumbprint(k) == thumbprint)
+        .ok_or_else(|| {
+            Error::Discovery(format!(
+                "AgentCard key {} is not published in the discovery document for '{}'",
+                thumbprint, authoritative.entity
+            ))
+        })?;
+    crate::verification::check_key_usable(
+        published,
+        crate::clock::now_unix(),
+        CARD_KEY_CLOCK_SKEW_SECS,
+    )
+    .map_err(|e| Error::Discovery(format!("AgentCard key is not usable: {}", e)))?;
+
+    let mut doc = derive_discovery_from_card(card)?;
+    doc.public_keys = vec![published.clone()];
+    doc.revocation_endpoint = authoritative.revocation_endpoint.clone();
+    for agent in &mut doc.agents {
+        if let Some(declared) = crate::discovery::find_agent_by_id(authoritative, &agent.agent_id) {
+            agent.status = declared.status;
+        }
+    }
+    Ok(doc)
+}
+
+/// Clock skew tolerated when checking the expiry of a card's published key.
+const CARD_KEY_CLOCK_SKEW_SECS: i64 = 60;
 
 fn slug(input: &str) -> String {
     input
@@ -692,6 +797,142 @@ mod tests {
             constraints.allowed_domains.as_ref().unwrap(),
             &vec!["partner.com".to_string()]
         );
+    }
+
+    /// Sync resolver over one mutable discovery document and an optional
+    /// revocation document.
+    struct MutableResolver {
+        doc: Mutex<DiscoveryDocument>,
+        revocation: Mutex<Option<RevocationDocument>>,
+    }
+
+    impl DiscoveryResolver for MutableResolver {
+        fn resolve_discovery(&self, _domain: &str) -> Result<DiscoveryDocument, Error> {
+            Ok(self.doc.lock().unwrap().clone())
+        }
+
+        fn resolve_revocation(
+            &self,
+            _domain: &str,
+            _discovery: &DiscoveryDocument,
+        ) -> Result<Option<RevocationDocument>, Error> {
+            Ok(self.revocation.lock().unwrap().clone())
+        }
+    }
+
+    /// A resolver-anchored store over example.com's discovery document,
+    /// which publishes the card key as `kid-1` and declares the card's agent.
+    fn anchored_fixture() -> (
+        LocalAgentCardStore,
+        Arc<MutableResolver>,
+        crate::crypto::KeyPair,
+    ) {
+        let (card, kp) = signed_card_with_key();
+        let vk = crate::crypto::load_verifying_key(&kp.public_key_pem).unwrap();
+        let doc = crate::discovery::build_discovery_document(
+            "example.com",
+            crate::types::discovery::EntityType::Both,
+            vec![crate::jwk::verifying_key_to_jwk(&vk, "kid-1")],
+            vec![declaration()],
+            0,
+            "2026-01-15T00:00:00Z",
+        );
+        let resolver = Arc::new(MutableResolver {
+            doc: Mutex::new(doc),
+            revocation: Mutex::new(None),
+        });
+        let store = LocalAgentCardStore::with_resolver(resolver.clone());
+        store.register(card).unwrap();
+        (store, resolver, kp)
+    }
+
+    fn verify_through(
+        store: &LocalAgentCardStore,
+        kp: &crate::crypto::KeyPair,
+    ) -> crate::verification::VerificationResult {
+        let sk = crate::crypto::load_signing_key(&kp.private_key_pem).unwrap();
+        let jwt = crate::credential::issue_credential(
+            &sk,
+            "kid-1",
+            "example.com",
+            "urn:agentpin:example.com:tester",
+            None,
+            vec![Capability::from("read:data")],
+            None,
+            None,
+            3600,
+        )
+        .unwrap();
+        crate::verification::verify_credential_with_resolver(
+            &jwt,
+            store,
+            &mut crate::pinning::KeyPinStore::new(),
+            None,
+            &crate::verification::VerifierConfig::default(),
+        )
+    }
+
+    /// The authoritative document's revocation data reaches credentials
+    /// verified through a card.
+    #[test]
+    fn anchored_store_applies_authoritative_revocation() {
+        use crate::error::ErrorCode;
+        let (store, resolver, kp) = anchored_fixture();
+        assert!(verify_through(&store, &kp).valid);
+
+        let doc = store.resolve_discovery("example.com").unwrap();
+        assert_eq!(
+            doc.revocation_endpoint.as_deref(),
+            Some("https://example.com/.well-known/agent-identity-revocations.json")
+        );
+
+        let mut rev = crate::revocation::build_revocation_document("example.com");
+        crate::revocation::add_revoked_key(
+            &mut rev,
+            "kid-1",
+            crate::types::revocation::RevocationReason::KeyCompromise,
+        );
+        *resolver.revocation.lock().unwrap() = Some(rev);
+        let result = verify_through(&store, &kp);
+        assert_eq!(result.error_code, Some(ErrorCode::KeyRevoked));
+    }
+
+    /// The agent status declared in the authoritative document is used, not
+    /// a synthesized "active".
+    #[test]
+    fn anchored_store_applies_authoritative_agent_status() {
+        use crate::error::ErrorCode;
+        let (store, resolver, kp) = anchored_fixture();
+        resolver.doc.lock().unwrap().agents[0].status = AgentStatus::Suspended;
+        let doc = store.resolve_discovery("example.com").unwrap();
+        assert_eq!(doc.agents[0].status, AgentStatus::Suspended);
+        let result = verify_through(&store, &kp);
+        assert_eq!(result.error_code, Some(ErrorCode::AgentInactive));
+    }
+
+    /// An expired or withdrawn card key stops resolving, at registration
+    /// and afterwards.
+    #[test]
+    fn anchored_store_applies_authoritative_key_state() {
+        let (store, resolver, kp) = anchored_fixture();
+
+        resolver.doc.lock().unwrap().public_keys[0].exp = Some("2020-01-01T00:00:00Z".to_string());
+        let err = store.resolve_discovery("example.com").unwrap_err();
+        assert!(err.to_string().contains("not usable"), "{}", err);
+        assert!(!verify_through(&store, &kp).valid);
+        // Registration is refused too.
+        let fresh = LocalAgentCardStore::with_resolver(resolver.clone());
+        assert!(fresh
+            .register(store.resolve_card("example.com").unwrap())
+            .is_err());
+
+        // Key removed from the authoritative document.
+        let other = generate_key_pair().unwrap();
+        let other_vk = crate::crypto::load_verifying_key(&other.public_key_pem).unwrap();
+        resolver.doc.lock().unwrap().public_keys =
+            vec![crate::jwk::verifying_key_to_jwk(&other_vk, "kid-2")];
+        let err = store.resolve_discovery("example.com").unwrap_err();
+        assert!(err.to_string().contains("not published"), "{}", err);
     }
 
     #[test]

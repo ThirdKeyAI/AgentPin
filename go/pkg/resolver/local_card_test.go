@@ -296,3 +296,73 @@ func TestTrustThumbprintEnablesRegistration(t *testing.T) {
 		t.Fatal("unanchored store has no allowlist")
 	}
 }
+
+// mutableResolver serves whatever documents the test currently holds.
+type mutableResolver struct {
+	doc *types.DiscoveryDocument
+	rev *types.RevocationDocument
+}
+
+func (m *mutableResolver) ResolveDiscovery(string) (*types.DiscoveryDocument, error) {
+	cp := *m.doc
+	return &cp, nil
+}
+
+func (m *mutableResolver) ResolveRevocation(string, *types.DiscoveryDocument) (*types.RevocationDocument, error) {
+	return m.rev, nil
+}
+
+// A resolver-anchored store keeps following the authoritative document
+// after registration: revocation data, key expiry and agent status.
+func TestResolverAnchoredStoreCarriesAuthoritativeState(t *testing.T) {
+	kp, _ := crypto.GenerateKeyPair()
+	decl := &types.AgentDeclaration{AgentID: "urn:agentpin:example.com:tester", Name: "Tester",
+		Capabilities: []types.Capability{"read:*"}, Status: types.AgentActive}
+	card, _ := a2a.BuildAndSignAgentCard("https://example.com/agent", decl, kp.PrivateKeyPEM, "kid-1",
+		"https://example.com/.well-known/agent-identity.json", a2a.BuildOptions{})
+	pub, _ := crypto.LoadPublicKey(kp.PublicKeyPEM)
+	doc := discovery.BuildDiscoveryDocument("example.com", types.EntityBoth,
+		[]types.JWK{jwk.VerifyingKeyToJWK(pub, "kid-1")}, []types.AgentDeclaration{*decl}, 0, "2026-01-15T00:00:00Z")
+	anchor := &mutableResolver{doc: &doc}
+	s := NewLocalAgentCardStoreWithResolver(anchor)
+	if err := s.Register(card); err != nil {
+		t.Fatal(err)
+	}
+	derived, err := s.ResolveDiscovery("example.com")
+	if err != nil || derived.Agents[0].Status != types.AgentActive {
+		t.Fatalf("baseline: %+v %v", derived, err)
+	}
+	if derived.RevocationEndpoint != doc.RevocationEndpoint {
+		t.Fatalf("revocation endpoint dropped: %q", derived.RevocationEndpoint)
+	}
+	if rev, err := s.ResolveRevocation("example.com", derived); err != nil || rev != nil {
+		t.Fatalf("no revocations yet: %v %v", rev, err)
+	}
+
+	// The issuer suspends the agent and publishes a revocation document.
+	doc.Agents[0].Status = types.AgentSuspended
+	anchor.rev = &types.RevocationDocument{AgentpinVersion: "0.1", Entity: "example.com",
+		RevokedKeys: []types.RevokedKey{{Kid: "kid-1"}}}
+	derived, err = s.ResolveDiscovery("example.com")
+	if err != nil || derived.Agents[0].Status != types.AgentSuspended {
+		t.Fatalf("suspension not seen: %+v %v", derived, err)
+	}
+	if rev, err := s.ResolveRevocation("example.com", derived); err != nil || rev == nil || len(rev.RevokedKeys) != 1 {
+		t.Fatalf("revocation data dropped: %v %v", rev, err)
+	}
+
+	// The key expires in the authoritative document.
+	doc.PublicKeys[0].Exp = "2020-01-01T00:00:00Z"
+	if _, err := s.ResolveDiscovery("example.com"); err == nil {
+		t.Fatal("expired authoritative key must fail discovery")
+	}
+	if err := NewLocalAgentCardStoreWithResolver(anchor).Register(card); err == nil {
+		t.Fatal("registration against an expired key must be refused")
+	}
+
+	// The key is withdrawn.
+	doc.PublicKeys = nil
+	if _, err := s.ResolveDiscovery("example.com"); err == nil {
+		t.Fatal("withdrawn key must fail discovery")
+	}
+}

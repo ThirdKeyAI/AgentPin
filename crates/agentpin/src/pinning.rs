@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use chrono::Utc;
-
 use crate::error::{Error, ErrorCode};
 use crate::jwk::{jwk_thumbprint, Jwk};
 use crate::types::pinning::{PinnedDomain, PinnedKey, TrustLevel};
@@ -17,7 +15,8 @@ pub enum PinningResult {
     Changed,
     /// Domain seen before; the key was not pinned but appeared in a discovery
     /// document alongside an already-pinned key, so it has been pinned as a
-    /// rotation (spec §7.2 continuity).
+    /// rotation (spec §7.2 continuity). Only returned when the caller opted
+    /// in with `allow_unsigned_rotation`.
     Rotated,
 }
 
@@ -55,19 +54,40 @@ impl KeyPinStore {
     ///
     /// - First use: every key in `document_keys` (plus `jwk`) is pinned.
     /// - Known domain, `jwk` pinned: `Matched`.
-    /// - Known domain, `jwk` not pinned, but at least one other key in
-    ///   `document_keys` is already pinned: `jwk` is pinned and `Rotated` is
-    ///   returned (rotation continuity, spec §7.2).
-    /// - Otherwise: `Changed`; nothing is modified.
+    /// - Otherwise: `Changed`; nothing is modified, even when the document
+    ///   also lists an already-pinned key. The discovery document is not
+    ///   signed by the pinned key, so its key list alone is not evidence
+    ///   that the pinned key's holder authorized the new one.
+    ///
+    /// Use [`check_and_pin_set_with`](Self::check_and_pin_set_with) to opt in
+    /// to rotation continuity.
     pub fn check_and_pin_set(
         &mut self,
         domain: &str,
         jwk: &Jwk,
         document_keys: &[Jwk],
     ) -> PinningResult {
+        self.check_and_pin_set_with(domain, jwk, document_keys, false)
+    }
+
+    /// [`check_and_pin_set`](Self::check_and_pin_set) with an explicit
+    /// rotation policy. With `allow_unsigned_rotation`, an unpinned `jwk` is
+    /// pinned and `Rotated` is returned when at least one other key in
+    /// `document_keys` is already pinned (rotation continuity, spec §7.2).
+    ///
+    /// This trusts the unsigned discovery document: anyone able to serve it
+    /// (a compromised web host, CDN or DNS record) can list the pinned
+    /// public key next to a key of their own and have that key pinned.
+    pub fn check_and_pin_set_with(
+        &mut self,
+        domain: &str,
+        jwk: &Jwk,
+        document_keys: &[Jwk],
+        allow_unsigned_rotation: bool,
+    ) -> PinningResult {
         let domain = &pin_key(domain);
         let key_hash = jwk_thumbprint(jwk);
-        let now = Utc::now().to_rfc3339();
+        let now = crate::clock::now_rfc3339();
 
         let Some(pinned) = self.domains.get_mut(domain) else {
             // First time seeing this domain — TOFU pin the whole key set.
@@ -94,10 +114,11 @@ impl KeyPinStore {
             return PinningResult::Matched;
         }
 
-        let continuity = document_keys.iter().any(|k| {
-            let h = jwk_thumbprint(k);
-            h != key_hash && pinned.pinned_keys.iter().any(|pk| pk.public_key_hash == h)
-        });
+        let continuity = allow_unsigned_rotation
+            && document_keys.iter().any(|k| {
+                let h = jwk_thumbprint(k);
+                h != key_hash && pinned.pinned_keys.iter().any(|pk| pk.public_key_hash == h)
+            });
         if continuity {
             self.add_key(domain, jwk);
             PinningResult::Rotated
@@ -110,7 +131,7 @@ impl KeyPinStore {
     pub fn add_key(&mut self, domain: &str, jwk: &Jwk) {
         let domain = &pin_key(domain);
         let key_hash = jwk_thumbprint(jwk);
-        let now = Utc::now().to_rfc3339();
+        let now = crate::clock::now_rfc3339();
 
         let pinned = self
             .domains
@@ -185,14 +206,27 @@ pub fn check_pinning(
 }
 
 /// Like [`check_pinning`], but pins the validated document's whole key set
-/// and accepts rotations (see [`KeyPinStore::check_and_pin_set`]).
+/// on first use (see [`KeyPinStore::check_and_pin_set`]). A new key on a
+/// known domain is a pin mismatch.
 pub fn check_pinning_set(
     store: &mut KeyPinStore,
     domain: &str,
     jwk: &Jwk,
     document_keys: &[Jwk],
 ) -> Result<PinningResult, Error> {
-    let result = store.check_and_pin_set(domain, jwk, document_keys);
+    check_pinning_set_with(store, domain, jwk, document_keys, false)
+}
+
+/// [`check_pinning_set`] with an explicit rotation policy (see
+/// [`KeyPinStore::check_and_pin_set_with`]).
+pub fn check_pinning_set_with(
+    store: &mut KeyPinStore,
+    domain: &str,
+    jwk: &Jwk,
+    document_keys: &[Jwk],
+    allow_unsigned_rotation: bool,
+) -> Result<PinningResult, Error> {
+    let result = store.check_and_pin_set_with(domain, jwk, document_keys, allow_unsigned_rotation);
     if result == PinningResult::Changed {
         return Err(Error::Verification {
             code: ErrorCode::KeyPinMismatch,
@@ -235,12 +269,31 @@ mod tests {
         store.check_and_pin("example.com", &old);
         // Rotation per §7.2: the document now lists both keys; the credential
         // was signed with the new one.
-        let r = store.check_and_pin_set("example.com", &new, &[old.clone(), new.clone()]);
+        let r =
+            store.check_and_pin_set_with("example.com", &new, &[old.clone(), new.clone()], true);
         assert_eq!(r, PinningResult::Rotated);
         assert_eq!(
             store.check_and_pin("example.com", &new),
             PinningResult::Matched
         );
+    }
+
+    #[test]
+    fn unsigned_rotation_is_a_pin_mismatch_by_default() {
+        let mut store = KeyPinStore::new();
+        let old = make_test_jwk("old", "x-old");
+        let new = make_test_jwk("new", "x-new");
+        store.check_and_pin("example.com", &old);
+        // Whoever serves the document can list the pinned public key next to
+        // a key of their own; that must not get the new key pinned.
+        let keys = [old.clone(), new.clone()];
+        let r = store.check_and_pin_set("example.com", &new, &keys);
+        assert_eq!(r, PinningResult::Changed);
+        assert_eq!(
+            store.get_domain("example.com").unwrap().pinned_keys.len(),
+            1
+        );
+        assert!(check_pinning_set(&mut store, "example.com", &new, &keys).is_err());
     }
 
     #[test]

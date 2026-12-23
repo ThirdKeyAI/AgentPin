@@ -130,3 +130,48 @@ func TestRevocationFreshness(t *testing.T) {
 		t.Fatal("unparsable updated_at must fail")
 	}
 }
+
+// Spec §8.3: a future or unparsable updated_at is invalid, with or without
+// a configured maximum age.
+func TestRevocationFutureUpdatedAtRejected(t *testing.T) {
+	kp, _ := crypto.GenerateKeyPair()
+	j, _ := jwk.PEMToJWK(kp.PublicKeyPEM, "k1")
+	disc := discoveryWith(t, j, "example.com")
+	doc := BuildRevocationDocument("example.com")
+	doc.UpdatedAt = time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339)
+	if err := VerifyRevocationDocument(&doc, disc); err != nil {
+		t.Fatalf("within clock skew: %v", err)
+	}
+	doc.UpdatedAt = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	if err := VerifyRevocationDocument(&doc, disc); err == nil {
+		t.Fatal("future updated_at must fail")
+	}
+	doc.UpdatedAt = "yesterday"
+	if err := VerifyRevocationDocument(&doc, disc); err == nil {
+		t.Fatal("unparsable updated_at must fail")
+	}
+}
+
+// A signature made with an expired or non-signature key does not count.
+func TestRevocationSigningKeyMustBeUsable(t *testing.T) {
+	kp, _ := crypto.GenerateKeyPair()
+	priv, _ := crypto.LoadPrivateKey(kp.PrivateKeyPEM)
+	j, _ := jwk.PEMToJWK(kp.PublicKeyPEM, "k1")
+	doc := BuildRevocationDocument("example.com")
+	if err := SignRevocationDocument(&doc, priv, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyRevocationDocument(&doc, discoveryWith(t, j, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+	expired := j
+	expired.Exp = "2020-01-01T00:00:00Z"
+	if err := VerifyRevocationDocument(&doc, discoveryWith(t, expired, "example.com")); err == nil {
+		t.Fatal("expired signing key must fail")
+	}
+	enc := j
+	enc.Use = "enc"
+	if err := VerifyRevocationDocument(&doc, discoveryWith(t, enc, "example.com")); err == nil {
+		t.Fatal("non-signature key must fail")
+	}
+}

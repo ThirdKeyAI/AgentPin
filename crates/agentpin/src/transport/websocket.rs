@@ -7,10 +7,21 @@ use crate::error::Error;
 
 const AUTH_TYPE: &str = "agentpin-auth";
 
+/// Room for the JSON envelope around a maximum-size credential.
+const MAX_MESSAGE_LEN: usize = super::MAX_CREDENTIAL_LEN + 1024;
+
 /// Extract the JWT from a WebSocket JSON auth message.
 ///
-/// Expects `{"type":"agentpin-auth","credential":"<JWT>"}`.
+/// Expects `{"type":"agentpin-auth","credential":"<JWT>"}`. The message is
+/// size-checked before it is parsed, and a credential longer than
+/// [`MAX_CREDENTIAL_LEN`](super::MAX_CREDENTIAL_LEN) is rejected.
 pub fn extract_credential(message: &str) -> Result<String, Error> {
+    if message.len() > MAX_MESSAGE_LEN {
+        return Err(Error::Transport(format!(
+            "Auth message exceeds {} bytes",
+            MAX_MESSAGE_LEN
+        )));
+    }
     let parsed: serde_json::Value = serde_json::from_str(message)
         .map_err(|e| Error::Transport(format!("Invalid JSON: {}", e)))?;
 
@@ -26,11 +37,12 @@ pub fn extract_credential(message: &str) -> Result<String, Error> {
         )));
     }
 
-    parsed
+    let jwt = parsed
         .get("credential")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| Error::Transport("Missing or non-string 'credential' field".into()))
+        .ok_or_else(|| Error::Transport("Missing or non-string 'credential' field".into()))?;
+    super::check_credential_len(jwt)?;
+    Ok(jwt.to_string())
 }
 
 /// Format a JWT as a WebSocket auth message JSON string.
@@ -73,5 +85,24 @@ mod tests {
         let msg = format_auth_message(jwt);
         let extracted = extract_credential(&msg).unwrap();
         assert_eq!(extracted, jwt);
+    }
+
+    #[test]
+    fn test_extract_rejects_oversized_input() {
+        let at_cap = "a".repeat(super::super::MAX_CREDENTIAL_LEN);
+        assert!(extract_credential(&format_auth_message(&at_cap)).is_ok());
+        let over = "a".repeat(super::super::MAX_CREDENTIAL_LEN + 1);
+        assert!(extract_credential(&format_auth_message(&over)).is_err());
+        // Deeply nested input is refused on size, before any JSON parsing.
+        let nested = "[".repeat(MAX_MESSAGE_LEN + 1);
+        let err = extract_credential(&nested).unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+    }
+
+    #[test]
+    fn test_extract_non_object_message() {
+        for msg in ["null", "[]", "\"x\"", "42"] {
+            assert!(extract_credential(msg).is_err());
+        }
     }
 }

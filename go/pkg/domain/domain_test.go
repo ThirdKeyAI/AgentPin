@@ -12,7 +12,6 @@ func TestNormalizeCanonicalizes(t *testing.T) {
 		"Example.Com.":          "example.com",
 		"bücher.example":        "xn--bcher-kva.example",
 		"XN--BCHER-KVA.example": "xn--bcher-kva.example",
-		"localhost":             "localhost",
 		"a-b.c1.example":        "a-b.c1.example",
 	}
 	for in, want := range cases {
@@ -57,5 +56,27 @@ func TestValidateHTTPSURLForDomain(t *testing.T) {
 		if err := ValidateHTTPSURLForDomain(in, "example.com"); err == nil {
 			t.Errorf("ValidateHTTPSURLForDomain(%q) accepted", in)
 		}
+	}
+}
+
+// Single-label names are not public identities; they are accepted only
+// through the explicit development option.
+func TestNormalizeRejectsSingleLabelByDefault(t *testing.T) {
+	for _, in := range []string{"localhost", "LOCALHOST.", "intranet", "xn--bcher-kva"} {
+		if got, err := Normalize(in); err == nil {
+			t.Errorf("Normalize(%q) = %q; want an error", in, got)
+		} else if !strings.Contains(err.Error(), "single-label names are not allowed") {
+			t.Errorf("Normalize(%q): unexpected error %v", in, err)
+		}
+	}
+	if _, err := HTTPSURLHost("https://localhost/.well-known/agent-identity.json"); err == nil {
+		t.Error("https URL on a single-label host accepted")
+	}
+	got, err := NormalizeWithOptions("LocalHost.", Options{AllowSingleLabel: true})
+	if err != nil || got != "localhost" {
+		t.Errorf("opt-in: %q, %v", got, err)
+	}
+	if _, err := NormalizeWithOptions("127.0.0.1", Options{AllowSingleLabel: true}); err == nil {
+		t.Error("the option must not admit IP literals")
 	}
 }

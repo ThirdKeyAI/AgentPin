@@ -41,14 +41,92 @@ export function buildDiscoveryDocument(entity, entityType, publicKeys, agents, m
     return doc;
 }
 
+function isPlainObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function present(v) {
+    return v !== undefined && v !== null;
+}
+
+function schemaError(message) {
+    return new AgentPinError(ErrorCode.DISCOVERY_INVALID, message);
+}
+
+function requireOptionalString(obj, field, where) {
+    if (present(obj[field]) && typeof obj[field] !== 'string') {
+        throw schemaError(`${where}${field} must be a string`);
+    }
+}
+
+function isStringArray(v) {
+    return Array.isArray(v) && v.every((s) => typeof s === 'string');
+}
+
 /**
- * Validate a discovery document's basic structural requirements.
+ * Schema pass over the parts of a discovery document the verifier reads, so
+ * a malformed document is a DISCOVERY_INVALID result instead of a TypeError
+ * somewhere downstream.
+ */
+function validateDiscoverySchema(doc) {
+    for (const field of ['entity', 'entity_type', 'revocation_endpoint', 'policy_url', 'schemapin_endpoint', 'a2a_endpoint', 'updated_at']) {
+        requireOptionalString(doc, field, '');
+    }
+    if (!Array.isArray(doc.public_keys) || doc.public_keys.length === 0) {
+        throw schemaError('Discovery document must have at least one public key');
+    }
+    doc.public_keys.forEach((k, i) => {
+        if (!isPlainObject(k)) throw schemaError(`public_keys[${i}] must be an object`);
+        if (typeof k.kid !== 'string' || k.kid.length === 0) {
+            throw schemaError(`public_keys[${i}].kid must be a non-empty string`);
+        }
+        for (const field of ['kty', 'crv', 'x', 'y', 'use', 'exp']) {
+            requireOptionalString(k, field, `public_keys[${i}].`);
+        }
+        if (present(k.key_ops) && !isStringArray(k.key_ops)) {
+            throw schemaError(`public_keys[${i}].key_ops must be an array of strings`);
+        }
+    });
+    if (!Array.isArray(doc.agents)) {
+        throw schemaError('agents must be an array');
+    }
+    doc.agents.forEach((a, i) => {
+        if (!isPlainObject(a)) throw schemaError(`agents[${i}] must be an object`);
+        if (typeof a.agent_id !== 'string' || a.agent_id.length === 0) {
+            throw schemaError(`agents[${i}].agent_id must be a non-empty string`);
+        }
+        for (const field of ['name', 'description', 'version', 'agent_type', 'status']) {
+            requireOptionalString(a, field, `agents[${i}].`);
+        }
+        if (present(a.capabilities) && !isStringArray(a.capabilities)) {
+            throw schemaError(`agents[${i}].capabilities must be an array of strings`);
+        }
+        if (present(a.constraints) && !isPlainObject(a.constraints)) {
+            throw schemaError(`agents[${i}].constraints must be an object`);
+        }
+        if (present(a.credential_ttl_max) && !(Number.isSafeInteger(a.credential_ttl_max) && a.credential_ttl_max >= 0)) {
+            throw schemaError(`agents[${i}].credential_ttl_max must be a non-negative integer`);
+        }
+    });
+    if (present(doc.web_bot_auth) && !isPlainObject(doc.web_bot_auth)) {
+        throw schemaError('web_bot_auth must be an object');
+    }
+    // A missing or non-numeric depth would make every later depth comparison
+    // NaN (never true), so it is required to be an integer here.
+    if (!Number.isInteger(doc.max_delegation_depth) || doc.max_delegation_depth < 0 || doc.max_delegation_depth > 3) {
+        throw schemaError('max_delegation_depth must be an integer 0-3');
+    }
+}
+
+/**
+ * Validate a discovery document: structural schema (types of every field
+ * the verifier reads), entity binding, endpoint URLs and delegation depth.
  * @param {object} doc
  * @param {string} expectedEntity
  * @throws {AgentPinError}
  */
 export function validateDiscoveryDocument(doc, expectedEntity) {
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    if (!isPlainObject(doc)) {
         throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, 'Discovery document must be a JSON object');
     }
     if (doc.agentpin_version !== '0.1') {
@@ -87,12 +165,7 @@ export function validateDiscoveryDocument(doc, expectedEntity) {
             throw new AgentPinError(ErrorCode.DISCOVERY_INVALID, `Invalid a2a_endpoint: ${e.message}`);
         }
     }
-    if (!doc.public_keys || doc.public_keys.length === 0) {
-        throw new AgentPinError(
-            ErrorCode.DISCOVERY_INVALID,
-            'Discovery document must have at least one public key'
-        );
-    }
+    validateDiscoverySchema(doc);
     // Web Bot Auth directories the entity vouches for (spec §18): any https
     // URL, since key directories may be hosted by a provider.
     if (doc.web_bot_auth !== undefined && doc.web_bot_auth !== null) {
@@ -112,12 +185,6 @@ export function validateDiscoveryDocument(doc, expectedEntity) {
             }
         }
     }
-    if (doc.max_delegation_depth > 3) {
-        throw new AgentPinError(
-            ErrorCode.DISCOVERY_INVALID,
-            'max_delegation_depth must be 0-3'
-        );
-    }
 }
 
 /**
@@ -127,7 +194,8 @@ export function validateDiscoveryDocument(doc, expectedEntity) {
  * @returns {object|null}
  */
 export function findKeyByKid(doc, kid) {
-    return doc.public_keys.find(k => k.kid === kid) || null;
+    if (!doc || !Array.isArray(doc.public_keys)) return null;
+    return doc.public_keys.find(k => k && k.kid === kid) || null;
 }
 
 /**
@@ -137,7 +205,8 @@ export function findKeyByKid(doc, kid) {
  * @returns {object|null}
  */
 export function findAgentById(doc, agentId) {
-    return doc.agents.find(a => a.agent_id === agentId) || null;
+    if (!doc || !Array.isArray(doc.agents)) return null;
+    return doc.agents.find(a => a && a.agent_id === agentId) || null;
 }
 
 /**
@@ -202,7 +271,7 @@ export const AllowedDomains = Object.freeze({
  * No redirects, 10 s timeout, 1 MiB body cap, JSON content type required
  * (see `net.js`).
  * @param {string} domain
- * @param {object} [opts] - Forwarded to `fetchJsonBounded` (fetchImpl, timeoutMs, maxBytes)
+ * @param {object} [opts] - Forwarded to `fetchJsonBounded` (fetchImpl, publicOnly, timeoutMs, maxBytes)
  * @returns {Promise<object>}
  */
 export async function fetchDiscoveryDocument(domain, opts = {}) {

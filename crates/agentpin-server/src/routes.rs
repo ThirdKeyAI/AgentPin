@@ -25,11 +25,13 @@ fn json_response<T: serde::Serialize>(doc: &T, cache_control: &'static str) -> R
 }
 
 pub async fn discovery(State(state): State<AppState>) -> Response {
+    state.refresh_discovery().await;
     let doc = state.discovery.read().await;
     json_response(&*doc, "public, max-age=3600")
 }
 
 pub async fn revocations(State(state): State<AppState>) -> Response {
+    state.refresh_revocation().await;
     let rev = state.revocation.read().await;
     match &*rev {
         Some(doc) => json_response(doc, "public, max-age=300"),
@@ -58,7 +60,7 @@ pub async fn wba_directory(State(state): State<AppState>, headers: HeaderMap) ->
         &dir.body,
         &host,
         &dir.keys,
-        chrono::Utc::now().timestamp(),
+        agentpin::clock::now_unix(),
         wba::MAX_VALIDITY_SECS,
     ) {
         Ok(h) => h,
@@ -127,6 +129,8 @@ mod tests {
             discovery: Arc::new(RwLock::new(discovery)),
             revocation: Arc::new(RwLock::new(None)),
             wba: None,
+            discovery_file: None,
+            revocation_file: None,
         }
     }
 
@@ -192,7 +196,7 @@ mod tests {
             &body,
             &headers,
             "test.com",
-            chrono::Utc::now().timestamp(),
+            agentpin::clock::now_unix(),
             60,
         )
         .unwrap();
@@ -296,6 +300,87 @@ mod tests {
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "public, max-age=300"
         );
+    }
+
+    fn revocation_json(revoked: &[&str]) -> String {
+        serde_json::json!({
+            "agentpin_version": "0.1",
+            "entity": "test.com",
+            "revoked_credentials": revoked
+                .iter()
+                .map(|id| serde_json::json!({
+                    "jti": id,
+                    "revoked_at": "2026-01-01T00:00:00Z",
+                    "reason": "key_compromise",
+                }))
+                .collect::<Vec<_>>(),
+            "revoked_agents": [],
+            "revoked_keys": [],
+            "updated_at": "2026-01-01T00:00:00Z",
+        })
+        .to_string()
+    }
+
+    async fn served_revocations(state: &AppState) -> usize {
+        let resp = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/agent-identity-revocations.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: RevocationDocument = serde_json::from_slice(&body).unwrap();
+        doc.revoked_credentials.len()
+    }
+
+    #[tokio::test]
+    async fn test_revocation_file_is_reloaded_when_it_changes() {
+        use std::time::{Duration, SystemTime};
+
+        let path = std::env::temp_dir().join(format!(
+            "agentpin-server-reload-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        // Explicit, distinct modification times: no reliance on clock
+        // granularity between writes.
+        let write = |content: &str, age_secs: u64| {
+            std::fs::write(&path, content).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .unwrap();
+        };
+
+        write(&revocation_json(&[]), 300);
+        let file = Arc::new(crate::state::DocumentFile::new(&path));
+        let mut state = test_state();
+        state.revocation = Arc::new(RwLock::new(Some(file.load().unwrap())));
+        state.revocation_file = Some(file);
+        assert_eq!(served_revocations(&state).await, 0);
+
+        // A credential revoked after startup is served without a restart.
+        write(&revocation_json(&["cred-1"]), 200);
+        assert_eq!(served_revocations(&state).await, 1);
+
+        // A broken or missing file keeps the last good copy.
+        write("{ not json", 100);
+        assert_eq!(served_revocations(&state).await, 1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(served_revocations(&state).await, 1);
+
+        // A later valid file is picked up again.
+        write(&revocation_json(&["cred-1", "cred-2"]), 50);
+        assert_eq!(served_revocations(&state).await, 2);
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// AP-23: HSTS is opt-in because the listener is plaintext.

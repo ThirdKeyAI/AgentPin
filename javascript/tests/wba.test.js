@@ -293,7 +293,8 @@ describe('wba sign and verify', () => {
             nonceStore: { checkAndRecord: async (k, ttlMs) => { seen = { k, ttlMs }; return true; } },
         });
         assert.ok(seen.k.startsWith(`${wba.thumbprint(key.publicKey())} `));
-        assert.ok(seen.ttlMs > 300000 && seen.ttlMs <= 361000);
+        // created + 300 s validity + 60 s skew + 2 s margin.
+        assert.ok(seen.ttlMs > 361000 && seen.ttlMs <= 363000, String(seen.ttlMs));
         // A failing store makes the request invalid.
         const failing = { nonceStore: { checkAndRecord: () => { throw new Error('boom'); } } };
         assert.strictEqual(await outcome(signedRequest(key), store, failing), WbaOutcome.INVALID);

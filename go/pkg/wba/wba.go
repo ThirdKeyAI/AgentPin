@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/bits"
+	"sync"
 	"time"
 
 	"github.com/ThirdKeyAi/agentpin/go/internal/weburl"
@@ -602,8 +603,9 @@ type KeyLookup interface {
 }
 
 // DirectoryKeyStore is an in-memory KeyLookup built from directories the
-// verifier resolved itself.
+// verifier resolved itself. Safe for concurrent use.
 type DirectoryKeyStore struct {
+	mu            sync.RWMutex
 	directories   map[string]*Directory
 	clockSkewSecs int64
 }
@@ -619,13 +621,17 @@ func (s *DirectoryKeyStore) Insert(signatureAgent string, d *Directory) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.directories[u] = d
+	s.mu.Unlock()
 	return nil
 }
 
 // Lookup implements KeyLookup.
 func (s *DirectoryKeyStore) Lookup(signatureAgent, keyid string) (PublicKey, bool, error) {
+	s.mu.RLock()
 	d, ok := s.directories[signatureAgent]
+	s.mu.RUnlock()
 	if !ok {
 		return PublicKey{}, false, wbaErr("directory not resolved")
 	}
@@ -758,6 +764,10 @@ func finish(req *httpsig.Request, c *candidate, key PublicKey, found bool, looku
 	return Outcome{Kind: Verified, Agent: a}
 }
 
+// NonceTTLMarginSecs is added to the lifetime of a recorded nonce beyond
+// the instant its signature stops passing the expiry check.
+const NonceTTLMarginSecs int64 = 2
+
 // checkNonce records the nonce of a verified signature in opts.NonceStore.
 func checkNonce(c *candidate, opts *VerifyOptions, now int64) error {
 	if opts.NonceStore == nil {
@@ -767,8 +777,9 @@ func checkNonce(c *candidate, opts *VerifyOptions, now int64) error {
 		return errors.New("signature has no nonce and replay protection is on")
 	}
 	// Keep the nonce until the signature can no longer pass the expiry
-	// check.
-	ttl := *c.sig.Params.Expires + opts.ClockSkewSecs - now
+	// check, plus a margin: a store that expires entries on whole seconds
+	// must not forget the nonce while the signature is still acceptable.
+	ttl := *c.sig.Params.Expires + opts.ClockSkewSecs - now + NonceTTLMarginSecs
 	if ttl < 1 {
 		ttl = 1
 	}

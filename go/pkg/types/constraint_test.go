@@ -180,3 +180,21 @@ func TestConstraintsEmptyAllowedDomainsRoundTrips(t *testing.T) {
 		t.Fatalf("nil lists must be omitted, got %s", data)
 	}
 }
+
+func TestUnknownDataClassificationIsRejected(t *testing.T) {
+	conf, bogus := DataConfidential, DataClassification("top-secret")
+	disc := &Constraints{DataClassificationMax: &conf}
+	cred := &Constraints{DataClassificationMax: &bogus}
+	if _, err := MergeConstraints(disc, cred); err == nil {
+		t.Fatal("unknown credential classification must not count as narrower")
+	}
+	if _, err := MergeConstraints(cred, disc); err == nil {
+		t.Fatal("unknown discovery classification must be rejected")
+	}
+	if _, err := MergeConstraints(nil, cred); err == nil {
+		t.Fatal("unknown classification must be rejected without discovery defaults")
+	}
+	if _, err := MergeConstraints(cred, nil); err == nil {
+		t.Fatal("unknown discovery classification must be rejected without credential constraints")
+	}
+}

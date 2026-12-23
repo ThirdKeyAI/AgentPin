@@ -164,20 +164,67 @@ def verify_agentpin_extension(card: dict) -> None:
     key inside its own extension. Pair with ``A2aAgentCardResolver`` for the
     full chain back to a trusted AgentPin discovery document.
     """
-    ext = card.get("agentpin") if card else None
-    if not ext:
-        raise AgentPinError(
-            ErrorCode.DISCOVERY_INVALID, "AgentCard has no agentpin extension"
-        )
+    validate_agent_card(card)
+    ext = card["agentpin"]
 
-    input_bytes = agent_card_signing_input(card)
-    public_pem = jwk_to_pem(ext["public_key_jwk"])
-    ok = verify_signature(public_pem, input_bytes, str(ext.get("signature", "")))
+    try:
+        input_bytes = agent_card_signing_input(card)
+        public_pem = jwk_to_pem(ext["public_key_jwk"])
+        ok = verify_signature(public_pem, input_bytes, ext["signature"])
+    except AgentPinError:
+        raise
+    except Exception:
+        ok = False
     if not ok:
         raise AgentPinError(
             ErrorCode.DISCOVERY_INVALID,
             "A2A AgentCard signature did not verify against extension JWK",
         )
+
+
+def validate_agent_card(card: object) -> None:
+    """Type-check the AgentCard fields this package reads, so a malformed
+    card is DISCOVERY_INVALID rather than a raw ``KeyError``/``TypeError``.
+
+    Raises ``AgentPinError(DISCOVERY_INVALID)``.
+    """
+
+    def bad(message: str) -> AgentPinError:
+        return AgentPinError(ErrorCode.DISCOVERY_INVALID, f"Invalid AgentCard: {message}")
+
+    if not isinstance(card, dict):
+        raise bad("not an object")
+    ext = card.get("agentpin")
+    if not ext:
+        raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "AgentCard has no agentpin extension")
+    if not isinstance(ext, dict):
+        raise bad("agentpin extension is not an object")
+    if not isinstance(ext.get("agentpin_endpoint"), str):
+        raise bad("agentpin.agentpin_endpoint must be a string")
+    if not isinstance(ext.get("signature"), str):
+        raise bad("agentpin.signature must be a string")
+    jwk = ext.get("public_key_jwk")
+    if not isinstance(jwk, dict) or not all(isinstance(jwk.get(f), str) for f in ("kty", "crv", "x", "y")):
+        raise bad("agentpin.public_key_jwk must be an EC JWK object")
+    if not isinstance(card.get("name"), str):
+        raise bad("name must be a string")
+    for name in ("description", "version", "url"):
+        if card.get(name) is not None and not isinstance(card.get(name), str):
+            raise bad(f"{name} must be a string")
+    skills = card.get("skills")
+    if skills is not None:
+        if not isinstance(skills, list):
+            raise bad("skills must be an array")
+        for i, skill in enumerate(skills):
+            if not isinstance(skill, dict) or not isinstance(skill.get("id"), str):
+                raise bad(f"skills[{i}].id must be a string")
+    caps = card.get("capabilities")
+    if caps is not None:
+        if not isinstance(caps, dict):
+            raise bad("capabilities must be an object")
+        allowed = caps.get("allowed_domains")
+        if allowed is not None and (not isinstance(allowed, list) or not all(isinstance(d, str) for d in allowed)):
+            raise bad("capabilities.allowed_domains must be an array of strings")
 
 
 def extension_key_thumbprint(extension: dict) -> str:

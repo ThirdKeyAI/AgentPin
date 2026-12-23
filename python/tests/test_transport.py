@@ -98,3 +98,40 @@ class TestGrpcTransport:
 
     def test_metadata_key_name(self):
         assert GRPC_METADATA_KEY == "agentpin-credential"
+
+
+class TestInputLimits:
+    AT_CAP = "a" * (8 * 1024)
+    OVER = AT_CAP + "a"
+
+    def test_credential_at_cap_is_accepted(self):
+        assert http_extract_credential("AgentPin " + self.AT_CAP) == self.AT_CAP
+        assert mcp_extract_credential(mcp_format_meta_field(self.AT_CAP)) == self.AT_CAP
+        assert ws_extract_credential(ws_format_auth_message(self.AT_CAP)) == self.AT_CAP
+        assert grpc_extract_credential(self.AT_CAP) == self.AT_CAP
+
+    def test_credential_over_cap_is_rejected(self):
+        for call in (
+            lambda: http_extract_credential("AgentPin " + self.OVER),
+            lambda: mcp_extract_credential(mcp_format_meta_field(self.OVER)),
+            lambda: ws_extract_credential(ws_format_auth_message(self.OVER)),
+            lambda: grpc_extract_credential(self.OVER),
+        ):
+            with pytest.raises(AgentPinError):
+                call()
+
+    @pytest.mark.parametrize("meta", [None, "x", 42, []])
+    def test_mcp_non_object_raises_library_error(self, meta):
+        with pytest.raises(AgentPinError):
+            mcp_extract_credential(meta)
+
+    @pytest.mark.parametrize("message", ["null", "[]", '"x"', "42", None, b"{}"])
+    def test_ws_non_object_raises_library_error(self, message):
+        with pytest.raises(AgentPinError):
+            ws_extract_credential(message)
+
+    def test_non_string_header_and_metadata_raise_library_error(self):
+        with pytest.raises(AgentPinError):
+            http_extract_credential(None)
+        with pytest.raises(AgentPinError):
+            grpc_extract_credential(42)

@@ -34,6 +34,7 @@ export {
     validateClaims,
     MalformedCredentialError,
     CREDENTIAL_VERSION,
+    MAX_DELEGATION_CHAIN_LEN,
 } from './jwt.js';
 
 export {
@@ -163,6 +164,7 @@ export {
     signAgentCard,
     buildAndSignAgentCard,
     verifyAgentpinExtension,
+    validateAgentCard,
     extensionKeyThumbprint,
     canonicalizeForSigning,
     agentCardSigningInput,
@@ -173,6 +175,7 @@ export {
     cardEndpointHost,
     deriveDiscoveryFromCard,
     cardKeyPublishedIn,
+    matchedCardKey,
 } from './resolverLocal.js';
 
 export {
@@ -197,6 +200,8 @@ export {
 export {
     parseTxtRecord,
     verifyDnsMatch,
+    verifyDnsSigningKey,
+    selectTxtRecord,
     txtRecordName,
     fetchDnsTxt,
 } from './dns.js';

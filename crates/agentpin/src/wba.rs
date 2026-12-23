@@ -17,7 +17,6 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64URL},
     Engine,
 };
-use chrono::Utc;
 use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, EncodePrivateKey};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -59,7 +58,9 @@ fn wba_err(msg: impl Into<String>) -> Error {
 
 /// Generate a new Ed25519 signing key from OS randomness.
 pub fn generate_signing_key() -> SigningKey {
-    SigningKey::generate(&mut rand_core::OsRng)
+    let mut secret = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, secret.as_mut());
+    SigningKey::from_bytes(&secret)
 }
 
 /// Load a signing key from PEM: Ed25519 or RSA (PKCS#8 or PKCS#1).
@@ -170,8 +171,13 @@ impl Jwk {
                 // Minimal encodings only (RFC 7518 §6.3.1), so the
                 // thumbprint is well defined.
                 let minimal = |v: &[u8]| v.first().is_some_and(|b| *b != 0);
-                let bits = n.len() * 8 - n.first().map_or(8, |b| b.leading_zeros() as usize);
-                if !minimal(&n) || !minimal(&e) || e.len() > 4 || !(2048..=8192).contains(&bits) {
+                // Checked before the bit length: an empty modulus would
+                // underflow the subtraction below.
+                if !minimal(&n) || !minimal(&e) || e.len() > 4 {
+                    return Err(Error::InvalidKeyFormat);
+                }
+                let bits = n.len() * 8 - n[0].leading_zeros() as usize;
+                if !(2048..=8192).contains(&bits) {
                     return Err(Error::InvalidKeyFormat);
                 }
                 Ok(PublicKey::RsaPss { n, e })
@@ -420,7 +426,7 @@ pub fn sign_request(
         }
     }
 
-    let created = opts.created.unwrap_or_else(|| Utc::now().timestamp());
+    let created = opts.created.unwrap_or_else(crate::clock::now_unix);
     let mut params = vec![
         Param::Created(created),
         Param::KeyId(thumbprint(&signing_key.public_key())),
@@ -596,7 +602,7 @@ impl KeyLookup for DirectoryKeyStore {
         Ok(find_key(
             dir,
             keyid,
-            Utc::now().timestamp(),
+            crate::clock::now_unix(),
             self.clock_skew_secs,
         ))
     }
@@ -748,6 +754,19 @@ pub(crate) fn finish(
     }
 }
 
+/// Extra seconds a nonce is remembered past the signature's last
+/// acceptable instant.
+pub const NONCE_TTL_MARGIN_SECS: i64 = 2;
+
+/// How long to remember the nonce of a signature expiring at `expires`.
+fn nonce_ttl_secs(expires: i64, clock_skew_secs: i64, now: i64) -> u64 {
+    expires
+        .saturating_add(clock_skew_secs)
+        .saturating_sub(now)
+        .saturating_add(NONCE_TTL_MARGIN_SECS)
+        .max(1) as u64
+}
+
 /// Record the nonce of a verified signature in `opts.nonce_store`.
 fn check_nonce(c: &Candidate, opts: &VerifyOptions, now: i64) -> Result<(), String> {
     let Some(store) = &opts.nonce_store else {
@@ -759,9 +778,11 @@ fn check_nonce(c: &Candidate, opts: &VerifyOptions, now: i64) -> Result<(), Stri
         .nonce
         .as_deref()
         .ok_or("signature has no nonce and replay protection is on")?;
-    // Keep the nonce until the signature can no longer pass the expiry check.
+    // Keep the nonce until the signature can no longer pass the expiry
+    // check, plus a margin so store and verifier clock granularity cannot
+    // leave a window in which the nonce is forgotten but still acceptable.
     let expires = c.sig.params.expires.unwrap_or(now);
-    let ttl = (expires + opts.clock_skew_secs - now).max(1) as u64;
+    let ttl = nonce_ttl_secs(expires, opts.clock_skew_secs, now);
     let fresh = store
         .check_and_record(
             &format!("{} {}", c.keyid, nonce),
@@ -788,7 +809,7 @@ pub(crate) fn worse(current: Option<WbaOutcome>, next: WbaOutcome) -> Option<Wba
 /// check, else `Unverified`. Set [`VerifyOptions::nonce_store`] to reject
 /// replays (§5.2.3).
 pub fn verify_request(req: &HttpRequest, keys: &dyn KeyLookup, opts: &VerifyOptions) -> WbaOutcome {
-    let now = opts.now.unwrap_or_else(|| Utc::now().timestamp());
+    let now = opts.now.unwrap_or_else(crate::clock::now_unix);
     let (candidates, invalid) = match candidates(req, opts, now) {
         Ok(v) => v,
         Err(outcome) => return outcome,
@@ -1273,7 +1294,7 @@ mod tests {
         let old = signed_request(
             &key,
             &SignOptions {
-                created: Some(Utc::now().timestamp() - 10_000),
+                created: Some(crate::clock::now_unix() - 10_000),
                 ..Default::default()
             },
         );
@@ -1357,8 +1378,8 @@ mod tests {
                 Component::keyed("signature-agent", "b"),
             ],
             &[
-                Param::Created(Utc::now().timestamp()),
-                Param::Expires(Utc::now().timestamp() + 60),
+                Param::Created(crate::clock::now_unix()),
+                Param::Expires(crate::clock::now_unix() + 60),
                 Param::KeyId(thumbprint(&key.public_key())),
                 Param::Tag(TAG.into()),
             ],
@@ -1482,6 +1503,27 @@ mod tests {
             PublicKey::Ed25519(key.verifying_key())
         );
         assert!(load_signing_key("not a key").is_err());
+    }
+
+    #[test]
+    fn nonce_ttl_keeps_a_margin_past_expiry() {
+        // Signature acceptable until expires + skew; the nonce outlives it.
+        assert_eq!(nonce_ttl_secs(1_000, 60, 990), 72);
+        assert_eq!(nonce_ttl_secs(1_000, 0, 1_000), 2);
+        // Never zero, never negative, no overflow on hostile values.
+        assert_eq!(nonce_ttl_secs(0, 0, 1_000), 1);
+        assert!(nonce_ttl_secs(i64::MAX, i64::MAX, 0) > 0);
+    }
+
+    #[test]
+    fn rsa_key_with_empty_modulus_is_rejected_without_panicking() {
+        for n in ["", "AA", "AQ"] {
+            let jwk: Jwk = serde_json::from_value(serde_json::json!({
+                "kty": "RSA", "n": n, "e": "AQAB"
+            }))
+            .unwrap();
+            assert!(jwk.public_key().is_err(), "n = {:?}", n);
+        }
     }
 
     #[test]

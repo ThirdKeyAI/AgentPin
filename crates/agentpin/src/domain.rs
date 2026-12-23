@@ -34,11 +34,24 @@ fn invalid(reason: &str) -> Error {
 /// - anything that is not a bare hostname is rejected: scheme, userinfo,
 ///   port, path, query, fragment, whitespace, control characters, IPv4 and
 ///   IPv6 literals, empty labels, labels longer than 63 octets, names longer
-///   than 253 octets and labels with a leading or trailing hyphen.
+///   than 253 octets, labels with a leading or trailing hyphen and
+///   single-label names such as `localhost` (see [`normalize_domain_with`]).
 ///
 /// The result is safe to use as a pin-store key, a file name component and
 /// a URL host.
 pub fn normalize_domain(input: &str) -> Result<String, Error> {
+    normalize_domain_with(input, false)
+}
+
+/// [`normalize_domain`] with single-label names (`localhost`, `intranet`)
+/// optionally allowed.
+///
+/// A single-label name is not a registrable domain: it resolves through the
+/// verifier's own search path to whatever the local network calls by that
+/// name, so it cannot anchor an identity and makes every fetch for it an
+/// internal request. `allow_single_label` exists for tests and development
+/// setups only; the verification paths in this crate never set it.
+pub fn normalize_domain_with(input: &str, allow_single_label: bool) -> Result<String, Error> {
     if input.is_empty() {
         return Err(invalid("empty"));
     }
@@ -78,6 +91,9 @@ pub fn normalize_domain(input: &str) -> Result<String, Error> {
     }
 
     validate_ascii_hostname(&host)?;
+    if !allow_single_label && !host.contains('.') {
+        return Err(invalid("single-label names are not allowed"));
+    }
     Ok(host)
 }
 
@@ -194,7 +210,16 @@ mod tests {
             normalize_domain("XN--BCHER-KVA.example").unwrap(),
             "xn--bcher-kva.example"
         );
-        assert_eq!(normalize_domain("localhost").unwrap(), "localhost");
+        assert!(normalize_domain("localhost").is_err());
+        assert!(normalize_domain("intranet.").is_err());
+        assert_eq!(
+            normalize_domain_with("LocalHost", true).unwrap(),
+            "localhost"
+        );
+        assert_eq!(
+            normalize_domain_with("example.com", true).unwrap(),
+            "example.com"
+        );
         assert_eq!(
             normalize_domain("a-b.c1.example").unwrap(),
             "a-b.c1.example"

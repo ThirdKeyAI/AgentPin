@@ -152,8 +152,7 @@ def validate_discovery_document(doc: dict, expected_entity: str) -> None:
         except AgentPinError as e:
             raise AgentPinError(ErrorCode.DISCOVERY_INVALID, f"Invalid a2a_endpoint: {e}") from None
 
-    if not doc.get("public_keys"):
-        raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "Discovery document must have at least one public key")
+    _validate_discovery_schema(doc)
 
     # Web Bot Auth directories the entity vouches for (spec §18): any https
     # URL, since key directories may be hosted by a provider.
@@ -172,22 +171,84 @@ def validate_discovery_document(doc: dict, expected_entity: str) -> None:
                     ErrorCode.DISCOVERY_INVALID, f"Invalid web_bot_auth signature agent: {e}"
                 ) from None
 
-    if doc.get("max_delegation_depth", 0) > 3:
-        raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "max_delegation_depth must be 0-3")
+    # An integer 0-3 is required: a missing, non-numeric or NaN depth would
+    # make every later depth comparison pass.
+    depth = doc.get("max_delegation_depth")
+    if not isinstance(depth, int) or isinstance(depth, bool) or not 0 <= depth <= 3:
+        raise AgentPinError(ErrorCode.DISCOVERY_INVALID, "max_delegation_depth must be an integer 0-3")
+
+
+def _schema_error(message: str) -> AgentPinError:
+    return AgentPinError(ErrorCode.DISCOVERY_INVALID, message)
+
+
+def _validate_discovery_schema(doc: dict) -> None:
+    """Type-check the fields the verifier reads, so a malformed document is
+    DISCOVERY_INVALID instead of a raw ``TypeError``/``AttributeError``
+    somewhere downstream."""
+    for name in ("entity_type", "policy_url", "schemapin_endpoint", "updated_at"):
+        if doc.get(name) is not None and not isinstance(doc.get(name), str):
+            raise _schema_error(f"{name} must be a string")
+
+    keys = doc.get("public_keys")
+    if not isinstance(keys, list) or not keys:
+        raise _schema_error("Discovery document must have at least one public key")
+    for i, key in enumerate(keys):
+        if not isinstance(key, dict):
+            raise _schema_error(f"public_keys[{i}] must be an object")
+        if not isinstance(key.get("kid"), str) or not key.get("kid"):
+            raise _schema_error(f"public_keys[{i}].kid must be a non-empty string")
+        for name in ("kty", "crv", "x", "y"):
+            if not isinstance(key.get(name), str):
+                raise _schema_error(f"public_keys[{i}].{name} must be a string")
+        for name in ("use", "exp"):
+            if key.get(name) is not None and not isinstance(key.get(name), str):
+                raise _schema_error(f"public_keys[{i}].{name} must be a string")
+        ops = key.get("key_ops")
+        if ops is not None and (not isinstance(ops, list) or not all(isinstance(o, str) for o in ops)):
+            raise _schema_error(f"public_keys[{i}].key_ops must be an array of strings")
+
+    agents = doc.get("agents")
+    if agents is None:
+        return
+    if not isinstance(agents, list):
+        raise _schema_error("agents must be an array")
+    for i, agent in enumerate(agents):
+        if not isinstance(agent, dict):
+            raise _schema_error(f"agents[{i}] must be an object")
+        if not isinstance(agent.get("agent_id"), str) or not agent.get("agent_id"):
+            raise _schema_error(f"agents[{i}].agent_id must be a non-empty string")
+        for name in ("name", "description", "version", "agent_type", "status"):
+            if agent.get(name) is not None and not isinstance(agent.get(name), str):
+                raise _schema_error(f"agents[{i}].{name} must be a string")
+        caps = agent.get("capabilities")
+        if caps is not None and (not isinstance(caps, list) or not all(isinstance(c, str) for c in caps)):
+            raise _schema_error(f"agents[{i}].capabilities must be an array of strings")
+        if agent.get("constraints") is not None and not isinstance(agent.get("constraints"), dict):
+            raise _schema_error(f"agents[{i}].constraints must be an object")
+        ttl = agent.get("credential_ttl_max")
+        if ttl is not None and (not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 0):
+            raise _schema_error(f"agents[{i}].credential_ttl_max must be a non-negative integer")
 
 
 def find_key_by_kid(doc: dict, kid: str) -> Optional[dict]:
-    """Find a public key by kid in a discovery document."""
-    for k in doc.get("public_keys", []):
-        if k.get("kid") == kid:
+    """Find a public key by kid in a discovery document.
+
+    Tolerates malformed documents (non-list ``public_keys``, non-object
+    entries): they simply never match.
+    """
+    keys = doc.get("public_keys") if isinstance(doc, dict) else None
+    for k in keys if isinstance(keys, list) else []:
+        if isinstance(k, dict) and k.get("kid") == kid:
             return k
     return None
 
 
 def find_agent_by_id(doc: dict, agent_id: str) -> Optional[dict]:
-    """Find an agent declaration by agent_id."""
-    for a in doc.get("agents", []):
-        if a.get("agent_id") == agent_id:
+    """Find an agent declaration by agent_id (malformed entries never match)."""
+    agents = doc.get("agents") if isinstance(doc, dict) else None
+    for a in agents if isinstance(agents, list) else []:
+        if isinstance(a, dict) and a.get("agent_id") == agent_id:
             return a
     return None
 

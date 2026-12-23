@@ -11,6 +11,8 @@ import {
     jwkThumbprint,
     parseTxtRecord,
     verifyDnsMatch,
+    verifyDnsSigningKey,
+    selectTxtRecord,
     txtRecordName,
     EntityType,
 } from '../src/index.js';
@@ -126,11 +128,40 @@ describe('verifyDnsMatch', () => {
         };
         assert.throws(() => verifyDnsMatch(doc, txt));
     });
+
+    it('anchors only the matching key when another key is appended', () => {
+        const legit = pemToJwk(generateKeyPair().publicKeyPem, 'legit');
+        const added = pemToJwk(generateKeyPair().publicKeyPem, 'added');
+        const txt = { kid: null, fingerprint: fingerprintForKey(legit) };
+        const doc = makeDiscovery([legit, added]);
+        assert.deepEqual(verifyDnsMatch(doc, txt), ['legit']);
+        verifyDnsSigningKey(doc, txt, 'legit');
+        assert.throws(() => verifyDnsSigningKey(doc, txt, 'added'), { code: 'DISCOVERY_INVALID' });
+        assert.throws(() => verifyDnsSigningKey(doc, txt, 'absent'));
+        // A second key reusing the anchored kid must not ride on the match.
+        const shadowed = makeDiscovery([legit, { ...added, kid: 'legit' }]);
+        assert.throws(() => verifyDnsSigningKey(shadowed, txt, 'legit'));
+    });
 });
 
 describe('txtRecordName', () => {
     it('strips trailing dot', () => {
         assert.equal(txtRecordName('example.com'), '_agentpin.example.com');
         assert.equal(txtRecordName('example.com.'), '_agentpin.example.com');
+    });
+});
+
+describe('selectTxtRecord', () => {
+    it('finds every record form the parser accepts', () => {
+        for (const value of ['V=agentpin1; fp=sha256:abc', 'v = agentpin1 ; fp = sha256:abc']) {
+            assert.equal(selectTxtRecord(['v=spf1 -all', value]).fingerprint, 'sha256:abc');
+        }
+    });
+
+    it('returns null when absent and throws when malformed', () => {
+        assert.equal(selectTxtRecord([]), null);
+        assert.equal(selectTxtRecord(['v=spf1 -all']), null);
+        assert.throws(() => selectTxtRecord(['v=agentpin1']));
+        assert.throws(() => selectTxtRecord(['v = agentpin9; fp=sha256:abc']));
     });
 });

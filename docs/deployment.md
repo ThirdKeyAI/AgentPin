@@ -50,6 +50,26 @@ agentpin-server \
 | `GET /.well-known/agent-identity-revocations.json` | `max-age=300` | Revocation document |
 | `GET /health` | — | Health check (`200 OK`) |
 
+### Updating documents
+
+`agentpin-server` re-reads the `--discovery` and `--revocation` files when
+their modification time changes; the check is a `stat` on each request to
+the corresponding endpoint, so a newly revoked credential, agent or key is
+served without a restart. Verifiers and caches may still hold the previous
+copy for up to the `Cache-Control` lifetime above.
+
+- Replace a file atomically (write a temporary file in the same directory,
+  then `mv` it over the old one) so a half-written document is never read.
+- If the new file is missing or does not parse, the server logs an error
+  and keeps serving the last good copy until the file changes again. Check
+  the log after every update: a typo in a revocation document means the
+  revocation is **not** being served.
+- A revocation file must be configured at startup (`--revocation`); one
+  cannot be added to a running server.
+- Web Bot Auth settings (`--wba-key`, `--wba-authority`, and the discovery
+  entity the key directory is served for) are read once at startup and need
+  a restart.
+
 ### Systemd Service
 
 ```ini

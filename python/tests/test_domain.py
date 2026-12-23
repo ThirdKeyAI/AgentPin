@@ -14,7 +14,6 @@ from agentpin.types import AgentPinError
         ("Example.Com.", "example.com"),
         ("bücher.example", "xn--bcher-kva.example"),
         ("XN--BCHER-KVA.example", "xn--bcher-kva.example"),
-        ("localhost", "localhost"),
         ("a-b.c1.example", "a-b.c1.example"),
     ],
 )

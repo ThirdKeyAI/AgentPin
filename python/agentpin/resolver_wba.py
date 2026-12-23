@@ -52,6 +52,14 @@ class DirectoryFetchOptions:
     #: Bounds applied to ``max-age``.
     min_ttl: float = 60
     max_ttl: float = 86_400
+    #: Most directories kept in the cache. When full, the entry whose
+    #: freshness expires soonest is evicted.
+    max_entries: int = 256
+    #: Minimum seconds between fetches of one directory caused by a keyid
+    #: its fresh cached copy does not contain. Within the interval such a
+    #: lookup is answered "not found" from the cache, so requests naming
+    #: random keyids cannot make the verifier refetch on every request.
+    min_refetch_interval: float = 30
 
 
 def _max_age(headers: Sequence[Tuple[str, str]]) -> Optional[int]:
@@ -106,6 +114,8 @@ def fetch_directory(
 class _Cached:
     directory: Directory
     fresh_until: float
+    #: Monotonic time of the last fetch attempt (successful or not).
+    last_attempt: float
 
 
 class CachingDirectoryResolver:
@@ -125,10 +135,17 @@ class CachingDirectoryResolver:
             return None
         return c.directory
 
+    def _store(self, url: str, directory: Directory, ttl: float, attempted: float) -> None:
+        with self._lock:
+            if url not in self._cache:
+                while self._cache and len(self._cache) >= max(self.opts.max_entries, 1):
+                    oldest = min(self._cache, key=lambda u: self._cache[u].fresh_until)
+                    del self._cache[oldest]
+            self._cache[url] = _Cached(directory, time.monotonic() + ttl, attempted)
+
     def insert(self, url: str, directory: Directory, ttl: float = 0) -> None:
         """Seed the cache (``ttl`` 0 records a stale copy used only as a fallback)."""
-        with self._lock:
-            self._cache[url] = _Cached(directory, time.monotonic() + ttl)
+        self._store(url, directory, ttl, float("-inf"))
 
     def lookup(self, signature_agent: str, keyid: str) -> Optional[PublicKey]:
         # Verified requests always pass a normalized https URL; plain URLs are
@@ -140,14 +157,26 @@ class CachingDirectoryResolver:
             key = find_key(cached, keyid, now, 60)
             if key is not None:
                 return key
+            # Unknown keyid in a fresh directory: refetch at most once per
+            # min_refetch_interval.
+            with self._lock:
+                c = self._cache.get(url)
+                recent = c is not None and time.monotonic() - c.last_attempt < self.opts.min_refetch_interval
+            if recent:
+                return None
+        attempted = time.monotonic()
         try:
             directory, ttl = fetch_directory(url, self.opts, fetch=self._fetch)
         except AgentPinError:
             # A failed fetch is not evidence: fall back to the last resolved
             # copy (§6.10).
+            with self._lock:
+                c = self._cache.get(url)
+                if c is not None:
+                    c.last_attempt = attempted
             stale = self._cached(url, False)
             if stale is None:
                 raise
             return find_key(stale, keyid, now, 60)
-        self.insert(url, directory, ttl)
+        self._store(url, directory, ttl, attempted)
         return find_key(directory, keyid, now, 60)

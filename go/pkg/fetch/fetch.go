@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -28,11 +29,32 @@ const (
 	DefaultMaxBytes int64 = 1 << 20
 )
 
+var (
+	publicOnlyOnce      sync.Once
+	publicOnlyTransport *http.Transport
+)
+
+// PublicOnlyTransport returns a shared transport that refuses to connect to
+// non-public addresses (see IsNonPublic). The check runs on the address
+// actually dialed, so DNS rebinding cannot bypass it; proxies are disabled
+// because a proxy would hide the destination address.
+func PublicOnlyTransport() *http.Transport {
+	publicOnlyOnce.Do(func() {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		dialer := &net.Dialer{Timeout: DefaultTimeout, Control: refuseNonPublic}
+		t.DialContext = dialer.DialContext
+		t.Proxy = nil
+		publicOnlyTransport = t
+	})
+	return publicOnlyTransport
+}
+
 // DefaultClient returns a client with the default timeout that never
-// follows redirects.
+// follows redirects and only connects to public addresses.
 func DefaultClient() *http.Client {
 	return &http.Client{
-		Timeout: DefaultTimeout,
+		Timeout:   DefaultTimeout,
+		Transport: PublicOnlyTransport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -53,6 +75,14 @@ func isJSONContentType(value string) bool {
 // statuses, non-JSON content types and bodies larger than maxBytes
 // (DefaultMaxBytes when <= 0). The client's redirect policy is always
 // overridden so redirects are reported rather than followed.
+//
+// Discovery, revocation and AgentCard fetches are driven by the iss of an
+// unverified credential, so the default client, and any supplied client
+// without a Transport of its own, uses PublicOnlyTransport: hosts that
+// resolve to loopback, private, link-local or other non-public addresses
+// are refused. Supplying a client with an explicit Transport is the opt-out
+// (tests against local servers, deployments behind an egress proxy); the
+// caller then owns the address policy.
 func JSONBounded(client *http.Client, url string, maxBytes int64) (body []byte, found bool, err error) {
 	if client == nil {
 		client = DefaultClient()
@@ -63,6 +93,9 @@ func JSONBounded(client *http.Client, url string, maxBytes int64) (body []byte, 
 		}
 		if c.Timeout == 0 {
 			c.Timeout = DefaultTimeout
+		}
+		if c.Transport == nil {
+			c.Transport = PublicOnlyTransport()
 		}
 		client = &c
 	}
@@ -140,10 +173,12 @@ type BoundedOptions struct {
 	Timeout time.Duration
 	// MaxBytes caps the response body (DefaultMaxBytes when <= 0).
 	MaxBytes int64
-	// PublicOnly refuses hosts that are, or resolve to, non-public
-	// addresses. The check runs on the address actually dialed, so DNS
-	// rebinding cannot bypass it, and proxies are disabled.
-	PublicOnly bool
+	// AllowNonPublic turns off the address guard. By default (false) hosts
+	// that are, or resolve to, non-public addresses are refused; the check
+	// runs on the address actually dialed, so DNS rebinding cannot bypass
+	// it, and proxies are disabled. Set only for tests against local
+	// servers.
+	AllowNonPublic bool
 	// Accept is the Accept header value.
 	Accept string
 }
@@ -183,7 +218,7 @@ func Bounded(rawURL string, opts BoundedOptions) (*Response, error) {
 		opts.MaxBytes = DefaultMaxBytes
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if opts.PublicOnly {
+	if !opts.AllowNonPublic {
 		if ip := net.ParseIP(u.Hostname()); ip != nil && IsNonPublic(ip) {
 			return nil, fmt.Errorf("refusing to fetch non-public address %s", rawURL)
 		}

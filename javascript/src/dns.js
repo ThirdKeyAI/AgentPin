@@ -91,31 +91,93 @@ export function parseTxtRecord(value) {
     return { version, kid, fingerprint: fp };
 }
 
+function normalizedThumbprint(jwk) {
+    const computed = jwkThumbprint(jwk).toLowerCase();
+    return computed.startsWith(FP_PREFIX) ? computed : `${FP_PREFIX}${computed}`;
+}
+
 /**
  * Cross-check a parsed TXT record's fingerprint against a discovery document.
  *
- * Returns nothing on success. Throws `AgentPinError(DISCOVERY_INVALID)` when no
- * key in `discovery.public_keys` matches `txt.fingerprint` (and `txt.kid` when
- * present).
+ * Returns the `kid`s of the keys that match `txt.fingerprint` (and `txt.kid`
+ * when present); never empty. Throws `AgentPinError(DISCOVERY_INVALID)` when
+ * no key in `discovery.public_keys` matches.
+ *
+ * Only the returned keys are DNS-anchored. The discovery document is
+ * unsigned, so anyone able to serve it can keep the matching key and append
+ * another. To accept a credential on the strength of the DNS record, use
+ * `verifyDnsSigningKey`.
  *
  * @param {object} discovery
  * @param {{ kid: string|null, fingerprint: string }} txt
+ * @returns {string[]}
  */
 export function verifyDnsMatch(discovery, txt) {
     const target = txt.fingerprint.toLowerCase();
-    for (const jwk of discovery.public_keys || []) {
-        let computed = jwkThumbprint(jwk).toLowerCase();
-        if (!computed.startsWith(FP_PREFIX)) {
-            computed = `${FP_PREFIX}${computed}`;
-        }
-        if (computed !== target) continue;
-        if (txt.kid && jwk.kid !== txt.kid) continue;
-        return;
+    const matched = (discovery.public_keys || [])
+        .filter((jwk) => normalizedThumbprint(jwk) === target)
+        .filter((jwk) => !txt.kid || jwk.kid === txt.kid)
+        .map((jwk) => jwk.kid);
+    if (matched.length === 0) {
+        throw new AgentPinError(
+            ErrorCode.DISCOVERY_INVALID,
+            `DNS TXT fingerprint ${target} does not match any key in the discovery document`
+        );
     }
-    throw new AgentPinError(
-        ErrorCode.DISCOVERY_INVALID,
-        `DNS TXT fingerprint ${target} does not match any key in the discovery document`
-    );
+    return matched;
+}
+
+/**
+ * Require that the key which signed a credential is the DNS-anchored one.
+ *
+ * Succeeds only when the discovery document has a key with `signingKid` and
+ * every key with that `kid` has the thumbprint published in the TXT record.
+ * Throws `AgentPinError(DISCOVERY_INVALID)` otherwise.
+ *
+ * @param {object} discovery
+ * @param {{ kid: string|null, fingerprint: string }} txt
+ * @param {string} signingKid - `kid` from the credential's JWT header
+ */
+export function verifyDnsSigningKey(discovery, txt, signingKid) {
+    verifyDnsMatch(discovery, txt);
+    const target = txt.fingerprint.toLowerCase();
+    const candidates = (discovery.public_keys || []).filter((jwk) => jwk.kid === signingKid);
+    const anchored = typeof signingKid === 'string'
+        && candidates.length > 0
+        && (!txt.kid || txt.kid === signingKid)
+        && candidates.every((jwk) => normalizedThumbprint(jwk) === target);
+    if (!anchored) {
+        throw new AgentPinError(
+            ErrorCode.DISCOVERY_INVALID,
+            `signing key '${signingKid}' is not the key anchored by the DNS TXT record`
+        );
+    }
+}
+
+/**
+ * Choose the AgentPin record among the TXT values published at one name.
+ *
+ * Every value is parsed and the first that parses is returned. Unrelated TXT
+ * data is skipped; a value that is recognizably an AgentPin record but
+ * malformed throws. `null` means no AgentPin record was published: the
+ * cross-check did not run, which is not a pass.
+ *
+ * @param {string[]} values
+ * @returns {{ version: string, kid: string|null, fingerprint: string }|null}
+ */
+export function selectTxtRecord(values) {
+    let malformed = null;
+    for (const value of values) {
+        try {
+            return parseTxtRecord(value);
+        } catch (err) {
+            if (!malformed && value.replace(/\s+/g, '').toLowerCase().includes('v=agentpin')) {
+                malformed = err;
+            }
+        }
+    }
+    if (malformed) throw malformed;
+    return null;
 }
 
 /**
@@ -134,14 +196,16 @@ export function txtRecordName(domain) {
  * `dns/promises`.
  *
  * Returns:
- *   - `null` when no `_agentpin` TXT record exists (or DNS NODATA/NOTFOUND)
+ *   - `null` when no `_agentpin` TXT record exists (or DNS NODATA/NOTFOUND).
+ *     The cross-check did not run: treat the domain as unauthenticated by
+ *     DNS, not as verified
  *   - parsed record when present
  * Throws `AgentPinError(DISCOVERY_INVALID)` when the record exists but is
  * malformed, or `AgentPinError(DISCOVERY_FETCH_FAILED)` for other DNS errors.
  *
- * When multiple TXT records exist at the same name, the first whose value
- * contains `v=agentpin1` is used. Multiple chunks per record are joined per
- * RFC 1464.
+ * When multiple TXT records exist at the same name, each is parsed and the
+ * first that parses is used (see `selectTxtRecord`). Multiple chunks per
+ * record are joined per RFC 1464.
  *
  * @param {string} domain
  * @returns {Promise<{ version: string, kid: string|null, fingerprint: string }|null>}
@@ -163,11 +227,5 @@ export async function fetchDnsTxt(domain) {
         );
     }
 
-    for (const chunks of records) {
-        const joined = chunks.join('');
-        if (joined.includes('v=agentpin1')) {
-            return parseTxtRecord(joined);
-        }
-    }
-    return null;
+    return selectTxtRecord(records.map((chunks) => chunks.join('')));
 }

@@ -119,8 +119,10 @@ impl AsyncDiscoveryResolver for A2aAgentCardResolver {
         }
 
         // Spec §4.10.4 step 5 (AP-4): bind the card to the AgentPin identity
-        // by requiring its key in the authoritative discovery document.
-        if self.require_discovery_binding {
+        // by requiring its key in the authoritative discovery document. The
+        // derived document then takes the published key (with its expiry),
+        // the revocation endpoint and the agent status from that document.
+        let discovery = if self.require_discovery_binding {
             let authoritative = crate::discovery::fetch_discovery_document_with(
                 domain,
                 &crate::net::FetchOptions {
@@ -129,15 +131,10 @@ impl AsyncDiscoveryResolver for A2aAgentCardResolver {
                 },
             )
             .await?;
-            if !crate::resolver_local::card_key_published_in(&authoritative, &card) {
-                return Err(Error::Discovery(format!(
-                    "AgentCard key for {} is not published in the domain's discovery document",
-                    domain
-                )));
-            }
-        }
-
-        let discovery = derive_discovery_from_card(&card)?;
+            crate::resolver_local::derive_bound_discovery(&card, &authoritative)?
+        } else {
+            derive_discovery_from_card(&card)?
+        };
 
         // Cache the original card for callers that want to inspect it.
         if let Ok(mut guard) = self.last_card.lock() {
@@ -147,13 +144,17 @@ impl AsyncDiscoveryResolver for A2aAgentCardResolver {
         Ok(discovery)
     }
 
+    /// Resolve revocation data exactly as [`crate::resolver::WellKnownResolver`]
+    /// does: the card-derived document carries the authoritative
+    /// `revocation_endpoint` (fetched fail-closed); without one the spec
+    /// §8.1 default endpoint is tried, where a 404 means "no revocations".
     async fn resolve_revocation(
         &self,
-        _domain: &str,
-        _discovery: &DiscoveryDocument,
+        domain: &str,
+        discovery: &DiscoveryDocument,
     ) -> Result<Option<RevocationDocument>, Error> {
-        // A2A AgentCards do not carry revocation data. Fall back to a separate
-        // revocation resolver via ChainResolver if revocation is required.
-        Ok(None)
+        crate::resolver::WellKnownResolver
+            .resolve_revocation(domain, discovery)
+            .await
     }
 }
